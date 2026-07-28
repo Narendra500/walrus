@@ -18,10 +18,10 @@ pub(crate) enum LPushData {
     Data(VecDeque<Data>),
 }
 
-/// Push a `Data` item at the start of the list with the key `list_key`.
+/// Push list items to the start of the list with the key `list_key`.
 pub struct LPush {
     list_key: Bytes,
-    /// Array containing the data to be pushed to the list.
+    /// Data items (either raw frames or pre-constructed data) to be pushed.
     data: LPushData,
 }
 

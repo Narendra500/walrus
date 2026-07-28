@@ -1,0 +1,1 @@
+rustflags = ["-Cforce-frame-pointers=yes"]

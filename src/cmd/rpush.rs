@@ -18,10 +18,10 @@ pub(crate) enum RPushData {
     Data(VecDeque<Data>),
 }
 
-/// Push a `Data` item into the list with the key `list_key`.
+/// Push list items to the end of the list with the key `list_key`.
 pub struct RPush {
     list_key: Bytes,
-    /// Array containing the data to be appended to the list.
+    /// Data items (either raw frames or pre-constructed data) to be appended.
     data: RPushData,
 }
 

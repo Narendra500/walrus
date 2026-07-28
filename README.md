@@ -18,14 +18,6 @@ Designed for maximum throughput and predictable latency, Walrus leverages the To
 * **Lists:** `LPUSH`, `RPUSH`, `LPOP`, `LRANGE`, `BLPOP`
 * **Connection & Utility:** `PING`
 
-## Architecture Highlights
-
-Walrus was engineered to minimize system calls and maximize network card utilization:
-
-* **Smart Batching & Pipelining:** Uses dynamic write buffer, allowing the server to parse and process heavily pipelined requests (e.g., 32+ commands per TCP frame) while executing only a single OS `write` syscall per event loop iteration.
-* **TCP Optimization:** Explicitly disables Nagle's algorithm (`TCP_NODELAY`) to prevent artificial kernel buffering, ensuring microsecond latency on small command payloads.
-* **Defensive Parsing:** The RESP parser handles TCP fragmentation natively, verifying payload boundaries before advancing buffer cursors to prevent out-of-bounds panics on incomplete network reads.
-
 ## Performance
 
 Walrus has been extensively profiled using `perf` and flamegraphs to eliminate kernel-level blocking. Walrus achieves exceptional throughput on standard hardware:

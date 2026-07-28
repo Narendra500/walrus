@@ -403,7 +403,7 @@ impl From<Data> for Frame {
             Data::Bytes(val) => Frame::Bulk(val),
             Data::String(val) => Frame::Simple(val),
             Data::Double(val) => Frame::Double(val),
-            // NOTE: This will flatten nested array's.
+            // NOTE: This will recursively convert nested arrays.
             Data::Array(arr) => {
                 let mut frame = Frame::array();
                 for item in arr.iter() {
@@ -429,7 +429,7 @@ impl TryFrom<Frame> for Data {
             Frame::Bulk(bytes) => Ok(optimize_storage(bytes)),
             Frame::Integer(val) => Ok(Data::Integer(val)),
             Frame::Double(val) => Ok(Data::Double(val)),
-            // NOTE: This will flatten nested arrays.
+            // NOTE: This will recursively convert nested arrays.
             Frame::Array(arr) => {
                 let mut data_vec = VecDeque::with_capacity(arr.len());
                 for frame in arr.into_iter() {

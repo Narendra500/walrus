@@ -10,11 +10,6 @@ use crate::frame::Frame;
 
 /// Send and receive `Frame` values from a remote peer.
 ///
-/// To read frames, `Connection` uses internal buffer wrapped in `BufWriter`
-/// for efficient writes to the buffer in batches. The buffer is filled with
-/// enough bytes to create a full frame. Then `Connection` creates a frame
-/// and returns it to the caller.
-///
 /// To send frames, the frame is first encoded into the write buffer.
 /// The contents of the write buffer are then written to the socket.
 #[derive(Debug)]
