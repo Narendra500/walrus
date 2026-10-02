@@ -53,7 +53,7 @@ impl ChunkedVec {
     }
 
     /// Returns the number of elements in the `ChunkedVec` instance.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         return self.length;
     }
 
@@ -126,7 +126,7 @@ impl ChunkedVec {
         self.length += 1;
 
         // unwrap safe because of check above.
-        self.chunks.front_mut().unwrap().push_back(value);
+        self.chunks.front_mut().unwrap().push_front(value);
     }
 
     /// Appends an owned `Data` element to the back of the last chunk.
@@ -275,7 +275,7 @@ impl ChunkedVec {
         } else {
             // unwrap safe as list isn't empty and front should contain atleast one `Data` element as
             // empty front chunks are dropped.
-            let data = self.chunks.front_mut().unwrap().pop_back();
+            let data = self.chunks.front_mut().unwrap().pop_front();
 
             if self.chunks.front().is_some_and(|c| c.is_empty()) {
                 self.chunks.pop_front();

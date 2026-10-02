@@ -30,7 +30,7 @@ pub use wtype::Type;
 
 use crate::{connection::Connection, db::Db, errors::WalrusError, frame::Frame, parse::Parse};
 
-pub(crate) enum Command {
+pub enum Command {
     Ping(Ping),
     Set(Set),
     Get(Get),
@@ -85,7 +85,7 @@ impl Command {
     /// Execute the command.
     ///
     /// The response is sent to client.
-    pub(crate) async fn execute(self, db: &Db, conn: &mut Connection) -> Result<(), WalrusError> {
+    pub async fn execute(self, db: &Db, conn: &mut Connection) -> Result<(), WalrusError> {
         match self {
             Command::Ping(cmd) => cmd.execute(conn).await,
             Command::Set(cmd) => cmd.execute(db, conn).await,
