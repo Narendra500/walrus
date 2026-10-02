@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::string::FromUtf8Error;
 use std::{io::Cursor, num::TryFromIntError};
 
+use crate::chunked_vector::ChunkedVec;
 use crate::db::{Data, optimize_storage};
 use crate::errors::WalrusError;
 use crate::parse;
@@ -431,7 +432,7 @@ impl TryFrom<Frame> for Data {
             Frame::Double(val) => Ok(Data::Double(val)),
             // NOTE: This will recursively convert nested arrays.
             Frame::Array(arr) => {
-                let mut data_vec = VecDeque::with_capacity(arr.len());
+                let mut data_vec = ChunkedVec::new();
                 for frame in arr.into_iter() {
                     data_vec.push_back(Data::try_from(frame)?);
                 }

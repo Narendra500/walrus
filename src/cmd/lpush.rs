@@ -4,6 +4,7 @@ use bytes::Bytes;
 
 use crate::{
     Connection,
+    chunked_vector::ChunkedVec,
     db::{Data, Db},
     errors::WalrusError,
     frame::Frame,
@@ -79,7 +80,7 @@ impl LPush {
                         _ => conn.write_error_frame(WalrusError::WrongType.get_msg()),
                     }
                 } else {
-                    let mut list = VecDeque::with_capacity(frames.len() - start_pos);
+                    let mut list = ChunkedVec::new();
                     for frame in frames.drain(start_pos..) {
                         list.push_front(
                             Data::try_from(frame).map_err(|e| WalrusError::Internal(e))?,
@@ -109,7 +110,7 @@ impl LPush {
                     new_data.make_contiguous().reverse();
                     let list_len = new_data.len();
 
-                    db.set(&key, Data::Array(new_data), None);
+                    db.set(&key, Data::Array(ChunkedVec::from(new_data)), None);
 
                     conn.write_data(&Data::Integer(list_len as i64));
                     db.notify_blocked(&key);

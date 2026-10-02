@@ -6,7 +6,7 @@ use dashmap::{
 };
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::BTreeSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -17,15 +17,14 @@ use tokio::{
     time::{self, Duration, Instant},
 };
 
-use crate::{errors::WalrusError, frame::Frame, parse};
+use crate::{chunked_vector::ChunkedVec, errors::WalrusError, frame::Frame, parse};
 
 /// Data stored in an entry.
 /// Can be Bytes, Simple String or an Vec<Data>
 #[derive(Clone, Debug, PartialEq)]
 pub enum Data {
     Bytes(Bytes),
-    /// VecDeque allowing O(1) push and pop operations at both ends of the list.
-    Array(VecDeque<Data>),
+    Array(ChunkedVec),
     String(Bytes),
     Integer(i64),
     Double(f64),

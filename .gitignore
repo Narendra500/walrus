@@ -4,3 +4,4 @@ perf*
 massif*
 flamegraph.svg
 FlameGraph
+.idea

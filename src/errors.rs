@@ -4,6 +4,7 @@ use core::fmt;
 const WRONGTYPE_ERR: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 const CONNECTION_CLOSED_ERR: &str = "Connection closed";
 const END_OF_STREAM_ERR: &str = "End of stream";
+const INDEX_OUT_OF_RANGE: &str = "Index requested out of range for the array";
 
 #[derive(Debug)]
 pub enum WalrusError {
@@ -12,6 +13,7 @@ pub enum WalrusError {
     Internal(String),
     ConnectionClosed,
     SyntaxError(String),
+    IndexOutOfRange,
 }
 
 impl WalrusError {
@@ -21,6 +23,7 @@ impl WalrusError {
             WalrusError::EndOfStream => END_OF_STREAM_ERR,
             WalrusError::Internal(msg) | WalrusError::SyntaxError(msg) => msg,
             WalrusError::ConnectionClosed => CONNECTION_CLOSED_ERR,
+            WalrusError::IndexOutOfRange => INDEX_OUT_OF_RANGE,
         }
     }
 }
@@ -32,6 +35,7 @@ impl std::fmt::Display for WalrusError {
             WalrusError::EndOfStream => fmt::Display::fmt(END_OF_STREAM_ERR, f),
             WalrusError::Internal(msg) | WalrusError::SyntaxError(msg) => fmt::Display::fmt(msg, f),
             WalrusError::ConnectionClosed => fmt::Display::fmt(CONNECTION_CLOSED_ERR, f),
+            WalrusError::IndexOutOfRange => fmt::Display::fmt(INDEX_OUT_OF_RANGE, f),
         }
     }
 }
@@ -74,6 +78,7 @@ impl Into<String> for WalrusError {
             WalrusError::EndOfStream => END_OF_STREAM_ERR.into(),
             WalrusError::Internal(msg) | WalrusError::SyntaxError(msg) => msg,
             WalrusError::ConnectionClosed => CONNECTION_CLOSED_ERR.into(),
+            WalrusError::IndexOutOfRange => INDEX_OUT_OF_RANGE.into(),
         }
     }
 }

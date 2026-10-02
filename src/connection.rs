@@ -69,7 +69,7 @@ impl Connection {
     ///
     /// Returns the frame parsed from `parse_frame` if frame is read successfuly
     /// else if connection is closed such that buffer was empty (no broken frame)
-    /// then `None` is returned. Otherwise `Error` is returned.
+    /// then `None` is returned. Otherwise, `Error` is returned.
     pub async fn read_frame(&mut self) -> Result<Option<Frame>, WalrusError> {
         loop {
             // Try to parse a frame. If enough data is buffered a frame is returned.
@@ -89,7 +89,7 @@ impl Connection {
                 if self.buffer.is_empty() {
                     return Ok(None);
                 } else {
-                    return Err("Connection reset by peer".into());
+                    return Err(WalrusError::ConnectionClosed);
                 }
             }
         }

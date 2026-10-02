@@ -1,0 +1,515 @@
+use std::{
+    collections::{
+        VecDeque,
+        vec_deque::{self, IntoIter},
+    },
+    ops::{Bound, RangeBounds},
+};
+
+use crate::{db::Data, errors::WalrusError};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChunkedVec {
+    chunks: VecDeque<VecDeque<Data>>,
+    chunk_capacity: usize,
+    length: usize,
+}
+
+pub struct DrainFront<'a> {
+    chunked_vec: &'a mut ChunkedVec,
+    current_iter: Option<IntoIter<Data>>,
+    remaining_to_drain: usize,
+}
+
+pub struct Range<'a> {
+    chunked_vec: &'a ChunkedVec,
+    current_chunk_idx: usize,
+    slice_a: &'a [Data],
+    slice_b: &'a [Data],
+    remaining: usize,
+}
+
+impl ChunkedVec {
+    /// Get a new list with chunk capacity of 512 elements.
+    pub(crate) fn new() -> Self {
+        let mut wrapper = VecDeque::with_capacity(1);
+        wrapper.push_back(VecDeque::with_capacity(512));
+        Self {
+            chunks: wrapper,
+            chunk_capacity: 512,
+            length: 0,
+        }
+    }
+
+    /// Get a new list with given chunk capacity.
+    pub(crate) fn with_chunk_capacity(chunk_capacity: usize) -> Self {
+        let mut wrapper = VecDeque::with_capacity(1);
+        wrapper.push_back(VecDeque::with_capacity(chunk_capacity));
+        Self {
+            chunks: wrapper,
+            chunk_capacity,
+            length: 0,
+        }
+    }
+
+    /// Returns the number of elements in the `ChunkedVec` instance.
+    pub(crate) fn len(&self) -> usize {
+        return self.length;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        return self.length == 0;
+    }
+
+    fn is_chunk_full(&self, chunk: &VecDeque<Data>) -> bool {
+        return chunk.len() == self.chunk_capacity;
+    }
+
+    /// Walk through the list from the front chunk to last until the correct chunk is found for the
+    /// index.
+    ///
+    /// # Returns
+    ///
+    /// Some((chunk_index, index inside chunk)) if successfull else None
+    fn get_chunk_and_inner_index(&self, mut index: usize) -> Option<(usize, usize)> {
+        if self.len() <= index {
+            return None;
+        }
+
+        // Explore chunks from the front until the target chunk is found.
+        let mut chunk_index = 0;
+        while index > self.chunks[chunk_index].len() {
+            index -= self.chunks[chunk_index].len();
+            chunk_index += 1;
+        }
+
+        Some((chunk_index, index))
+    }
+
+    /// Get `Data` element at `index`.
+    /// # Returns
+    /// `Data` if index is within range else `WalrusError`.
+    pub(crate) fn get_at_index(&self, index: usize) -> Result<Data, WalrusError> {
+        let Some((chunk_index, index)) = self.get_chunk_and_inner_index(index) else {
+            return Err(WalrusError::IndexOutOfRange);
+        };
+
+        Ok(self.chunks[chunk_index][index].clone())
+    }
+
+    /// Get immutable reference to the `Data` element at `index`.
+    /// # Returns
+    /// Reference to `Data` if index is within range else `WalrusError`.
+    pub(crate) fn get_at_index_ref(&self, mut index: usize) -> Result<&Data, WalrusError> {
+        if self.len() <= index {
+            return Err(WalrusError::IndexOutOfRange);
+        }
+
+        // Explore chunks from the front until the target chunk is found.
+        let mut chunk_index = 0;
+        while index > self.chunks[chunk_index].len() {
+            index -= self.chunks[chunk_index].len();
+            chunk_index += 1;
+        }
+
+        Ok(&self.chunks[chunk_index][index])
+    }
+
+    pub(crate) fn push_front(&mut self, value: Data) {
+        // If either the back chunk is full or doesn't exist, push a new empty chunk to the back
+        // with self.chunk_capacity.
+        if self.chunks.front().map_or(true, |c| self.is_chunk_full(c)) {
+            self.chunks
+                .push_front(VecDeque::with_capacity(self.chunk_capacity));
+        }
+
+        self.length += 1;
+
+        // unwrap safe because of check above.
+        self.chunks.front_mut().unwrap().push_back(value);
+    }
+
+    /// Appends an owned `Data` element to the back of the last chunk.
+    pub(crate) fn push_back(&mut self, value: Data) {
+        // If either the back chunk is full or doesn't exist, push a new empty chunk to the back
+        // with self.chunk_capacity.
+        if self.chunks.back().map_or(true, |c| self.is_chunk_full(c)) {
+            self.chunks
+                .push_back(VecDeque::with_capacity(self.chunk_capacity));
+        }
+
+        self.length += 1;
+
+        // unwrap safe because of check above.
+        self.chunks.back_mut().unwrap().push_back(value);
+    }
+
+    /// Insert a value at the given index by shifting element present at the index to right.
+    ///
+    /// # Returns
+    /// `Walrus::IndexOutOfRange` error if given index exceeds list capacity else `Ok(())`
+    pub(crate) fn insert(&mut self, index: usize, value: Data) -> Result<(), WalrusError> {
+        // return if index out of range.
+        let Some((chunk_index, index)) = self.get_chunk_and_inner_index(index) else {
+            return Err(WalrusError::IndexOutOfRange);
+        };
+
+        // If target chunk has enough space.
+        if self.chunks[chunk_index].len() < self.chunk_capacity {
+            if index == 0 {
+                self.chunks[chunk_index].push_front(value);
+            } else if index == self.chunks[chunk_index].len() {
+                self.chunks[chunk_index].push_back(value);
+            } else {
+                self.chunks[chunk_index].insert(index, value);
+            }
+        }
+        // Target chunk is full so look at the neighbors for space or split chunk into two.
+        else {
+            // If value is to be inserted at the front of the chunk and left neighbor isn't full
+            // then push the value to the back of the left neighbor.
+            if index == 0
+                && chunk_index != 0
+                && self.chunks[chunk_index - 1].len() < self.chunk_capacity
+            {
+                self.chunks[chunk_index - 1].push_back(value);
+            }
+            // If value is to be inserted at the back of the chunk and right neighbor isn't full
+            // then remove and push the last value of the target chunk to the front of the right neighbor and
+            // then push the value to be inserted to the back of the target chunk.
+            else if index == self.len() - 1
+                && chunk_index != self.chunks.len() - 1
+                && self.chunks[chunk_index + 1].len() < self.chunk_capacity
+            {
+                let value_to_shift_right = self.chunks[chunk_index].pop_back().unwrap();
+                self.chunks[chunk_index + 1].push_front(value_to_shift_right);
+                self.chunks[chunk_index].push_back(value);
+            }
+            // Since neighbors are full (or don't exist) split the target chunk into two and
+            // insert the value in the appropriate half and insert the second half into the list
+            // right after target chunk.
+            else {
+                let chunk_len = self.chunk_capacity;
+                let mut second_half = self.chunks[chunk_index].split_off(chunk_len / 2);
+
+                // index is in first half of the chunk.
+                if index <= self.chunks[chunk_index].len() {
+                    if index == 0 {
+                        self.chunks[chunk_index].push_front(value);
+                    } else if index == self.chunks[chunk_index].len() {
+                        self.chunks[chunk_index].push_back(value);
+                    } else {
+                        self.chunks[chunk_index].insert(index, value);
+                    }
+                }
+                // index is in second half of the chunk, subtract length of first half from index to
+                // adjust for position in second half of the chunk.
+                else {
+                    let index = index - self.chunks[chunk_index].len();
+                    if index == 0 {
+                        second_half.push_front(value);
+                    } else if index == second_half.len() {
+                        second_half.push_back(value);
+                    } else {
+                        second_half.insert(index, value);
+                    }
+                }
+
+                // Insert second half of the chunk right after target chunk.
+                self.chunks.insert(chunk_index + 1, second_half);
+            }
+        }
+
+        self.length += 1;
+
+        Ok(())
+    }
+
+    /// Checks current chunk can be merged with any immediate neighbouring chunk and merges if
+    /// possible.
+    /// let N be the chunk at `chunk_index` and N-1 and N+1 be its immediate neighbours.
+    /// Merging happens if len(N) + (len(N-1) OR len(N+1)) less than or equal to `MAX_CHUNK_CAPACITY`
+    fn merge_chunks(&mut self, chunk_index: usize) {
+        // Only merges middle chunks.
+        if chunk_index == 0 || chunk_index >= self.len() - 1 {
+            return;
+        }
+
+        let prev_len = self.chunks[chunk_index - 1].len();
+        let cur_len = self.chunks[chunk_index].len();
+        let next_len = self.chunks[chunk_index + 1].len();
+
+        // chunk_index boundries verified at the start of the function so unwrap is safe.
+        if prev_len + cur_len <= self.chunk_capacity {
+            let mut cur_chunk = self.chunks.remove(chunk_index).unwrap();
+            self.chunks[chunk_index - 1].append(&mut cur_chunk);
+        } else if cur_len + next_len <= self.chunk_capacity {
+            let mut next_chunk = self.chunks.remove(chunk_index + 1).unwrap();
+            self.chunks[chunk_index].append(&mut next_chunk);
+        }
+    }
+
+    /// Removes the last element of the list and returns it or `None` if list is empty.
+    pub(crate) fn pop_back(&mut self) -> Option<Data> {
+        if self.is_empty() {
+            None
+        } else {
+            // unwrap safe as list isn't empty and back should contain atleast one `Data` element as
+            // empty back chunks are dropped.
+            let data = self.chunks.back_mut().unwrap().pop_back();
+
+            if self.chunks.back().is_some_and(|c| c.is_empty()) {
+                self.chunks.pop_back();
+            }
+
+            self.length -= 1;
+
+            data
+        }
+    }
+
+    /// Removes the first element of the list and returns it or `None` if list is empty.
+    pub(crate) fn pop_front(&mut self) -> Option<Data> {
+        if self.is_empty() {
+            None
+        } else {
+            // unwrap safe as list isn't empty and front should contain atleast one `Data` element as
+            // empty front chunks are dropped.
+            let data = self.chunks.front_mut().unwrap().pop_back();
+
+            if self.chunks.front().is_some_and(|c| c.is_empty()) {
+                self.chunks.pop_front();
+            }
+
+            self.length -= 1;
+
+            data
+        }
+    }
+
+    /// Removes and returns the element at the index if index is in range else
+    /// `WalrusError::IndexOutOfRange` error is returned.
+    pub(crate) fn remove(&mut self, index: usize) -> Result<Data, WalrusError> {
+        let Some((chunk_index, index)) = self.get_chunk_and_inner_index(index) else {
+            return Err(WalrusError::IndexOutOfRange);
+        };
+
+        let chunk = &mut self.chunks[chunk_index];
+        let data;
+
+        // index is within range so unwrap is safe.
+        if index == 0 {
+            data = chunk.pop_front().unwrap();
+        } else if index == chunk.len() - 1 {
+            data = chunk.pop_back().unwrap();
+        } else {
+            data = chunk.remove(index).unwrap();
+        }
+
+        self.length -= 1;
+
+        if chunk.is_empty() {
+            self.chunks.remove(chunk_index);
+        } else {
+            self.merge_chunks(chunk_index);
+        }
+
+        Ok(data)
+    }
+
+    /// Appends the values of `other` into `self` consuming `other`.
+    pub(crate) fn append(&mut self, other: VecDeque<Data>) {
+        let other_len = other.len();
+        for value in other.into_iter() {
+            self.push_back(value);
+        }
+
+        self.length += other_len;
+    }
+
+    /// Immutable iterator across all elements in all chunks from front to back.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Data> {
+        self.chunks.iter().flatten()
+    }
+
+    /// Mutable iterator across all elements in all chunks from front to back.
+    pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Data> {
+        self.chunks.iter_mut().flatten()
+    }
+
+    /// Drain the count number of elements from the front of the list by taking ownership of them.
+    pub fn drain_front(&mut self, count: usize) -> DrainFront<'_> {
+        let actual_count = count.min(self.length);
+        DrainFront {
+            chunked_vec: self,
+            current_iter: None,
+            remaining_to_drain: actual_count,
+        }
+    }
+
+    pub fn range<R>(&self, bounds: R) -> Range<'_>
+    where
+        R: RangeBounds<usize>,
+    {
+        let start = match bounds.start_bound() {
+            Bound::Included(&s) => s,
+            Bound::Excluded(&s) => s + 1,
+            Bound::Unbounded => 0,
+        };
+
+        let end = match bounds.end_bound() {
+            Bound::Included(&e) => (e + 1).min(self.length),
+            Bound::Excluded(&e) => e.min(self.length),
+            Bound::Unbounded => self.length,
+        };
+
+        if start >= end {
+            return Range {
+                chunked_vec: self,
+                current_chunk_idx: self.chunks.len(),
+                slice_a: &[],
+                slice_b: &[],
+                remaining: 0,
+            };
+        }
+
+        let remaining = end - start;
+        let (chunk_index, index) = self
+            .get_chunk_and_inner_index(start)
+            .expect("Index within bounds expected valid chunk_index and offset");
+        let (slice_a, slice_b) = slice_vecdeque(&self.chunks[chunk_index], index);
+
+        Range {
+            chunked_vec: self,
+            current_chunk_idx: chunk_index,
+            slice_a,
+            slice_b,
+            remaining,
+        }
+    }
+}
+
+impl IntoIterator for ChunkedVec {
+    type Item = Data;
+    type IntoIter = std::iter::Flatten<vec_deque::IntoIter<VecDeque<Data>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.chunks.into_iter().flatten()
+    }
+}
+
+impl From<VecDeque<Data>> for ChunkedVec {
+    fn from(value: VecDeque<Data>) -> Self {
+        let mut chunked_vec = Self::new();
+        for item in value.into_iter() {
+            chunked_vec.push_back(item);
+        }
+        chunked_vec
+    }
+}
+
+impl<'a> Iterator for DrainFront<'a> {
+    type Item = Data;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining_to_drain == 0 {
+            return None;
+        }
+
+        loop {
+            // Check if current extracted chunk has any items left if yes return it.
+            if let Some(ref mut iter) = self.current_iter {
+                if let Some(item) = iter.next() {
+                    self.remaining_to_drain -= 1;
+                    self.chunked_vec.length -= 1;
+                    return Some(item);
+                }
+            }
+
+            // Current chunk exhausted or None; inspect next node.
+            let front_chunk = self
+                .chunked_vec
+                .chunks
+                .front()
+                .expect("Expected ChunkedVec to have more chunks");
+
+            // Entire chunk fits in remaining count so take the entire chunk.
+            if self.remaining_to_drain >= front_chunk.len() {
+                let full_chunk = self.chunked_vec.chunks.pop_front().unwrap();
+                self.current_iter = Some(full_chunk.into_iter());
+            }
+            // Only need a partial slice of this chunk so drain the chunk until remaining count.
+            else {
+                let count = self.remaining_to_drain;
+                let partial: VecDeque<Data> = self
+                    .chunked_vec
+                    .chunks
+                    .front_mut()
+                    .expect("Expected ChunkedVec to have more chunks")
+                    .drain(0..count)
+                    .collect();
+                self.current_iter = Some(partial.into_iter());
+            }
+        }
+    }
+}
+
+impl<'a> Iterator for Range<'a> {
+    type Item = &'a Data;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+
+        loop {
+            // Try to yield from slice_a.
+            if let Some((first, rest)) = self.slice_a.split_first() {
+                self.slice_a = rest;
+                self.remaining -= 1;
+                return Some(first);
+            }
+
+            // Try to yeild from slice_b.
+            if let Some((first, rest)) = self.slice_b.split_first() {
+                self.slice_b = rest;
+                self.remaining -= 1;
+                return Some(first);
+            }
+
+            // Current chunk exhausted; advance to next chunk.
+            self.current_chunk_idx += 1;
+            if self.current_chunk_idx >= self.chunked_vec.chunks.len() {
+                return None;
+            }
+
+            // Get slices from next chunk.
+            let next_chunk = &self.chunked_vec.chunks[self.current_chunk_idx];
+            let (s1, s2) = next_chunk.as_slices();
+            self.slice_a = s1;
+            self.slice_b = s2;
+        }
+    }
+}
+
+impl<'a> ExactSizeIterator for Range<'a> {}
+
+impl<'a> Drop for DrainFront<'a> {
+    fn drop(&mut self) {
+        for _ in self.by_ref() {}
+    }
+}
+
+/// Slice VecDeque into two contiguous ring-buffer slices sliced from offset(Inclusive).
+fn slice_vecdeque(deque: &VecDeque<Data>, offset: usize) -> (&[Data], &[Data]) {
+    let (s1, s2) = deque.as_slices();
+    // Offset within range of the first contiguous ring-buffer slice.
+    if offset < s1.len() {
+        (&s1[offset..], s2)
+    }
+    // Offset within second slice.
+    else {
+        let second_offset = offset - s1.len();
+        (&[], &s2[second_offset..])
+    }
+}
