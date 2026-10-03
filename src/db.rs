@@ -71,7 +71,7 @@ struct Shared {
 /// When `Db` instance is created a background task is created to expire values after the
 /// requested duration has elapsed. This task terminates when `Db` instance is dropped.
 #[derive(Clone)]
-pub(crate) struct Db {
+pub struct Db {
     shared: Arc<Shared>,
 }
 
@@ -97,7 +97,7 @@ impl Data {
 
 impl Db {
     /// Create a new empty `Db` instance.
-    pub(crate) fn new() -> Db {
+    pub fn new() -> Db {
         let shared = Arc::new(Shared {
             state: State {
                 entries: DashMap::with_capacity_and_hasher_and_shard_amount(
@@ -121,7 +121,7 @@ impl Db {
     /// Get the value associated with a key.
     ///
     /// Returns `None` if no value is associated with the key.
-    pub(crate) fn get(&self, key: &Bytes) -> Option<Data> {
+    pub fn get(&self, key: &Bytes) -> Option<Data> {
         // clone here is shallow as data is stored using `Bytes`.
         self.shared
             .state

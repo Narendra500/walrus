@@ -28,9 +28,12 @@ pub use lrange::LRange;
 mod wtype;
 pub use wtype::Type;
 
+mod info;
+pub use info::Info;
+
 use crate::{connection::Connection, db::Db, errors::WalrusError, frame::Frame, parse::Parse};
 
-pub(crate) enum Command {
+pub enum Command {
     Ping(Ping),
     Set(Set),
     Get(Get),
@@ -41,6 +44,7 @@ pub(crate) enum Command {
     LLen(LLen),
     LRange(LRange),
     Type(Type),
+    Info(Info),
     Unknown(String),
 }
 
@@ -75,6 +79,8 @@ impl Command {
             Command::LRange(LRange::parse_frame(&mut parse)?)
         } else if command_name.eq_ignore_ascii_case(b"type") {
             Command::Type(Type::parse_frames(&mut parse)?)
+        } else if command_name.eq_ignore_ascii_case(b"info") {
+            Command::Info(Info::parse_frames(&mut parse)?)
         } else {
             Command::Unknown(String::from_utf8_lossy(&command_name[..]).to_string())
         };
@@ -85,7 +91,7 @@ impl Command {
     /// Execute the command.
     ///
     /// The response is sent to client.
-    pub(crate) async fn execute(self, db: &Db, conn: &mut Connection) -> Result<(), WalrusError> {
+    pub async fn execute(self, db: &Db, conn: &mut Connection) -> Result<(), WalrusError> {
         match self {
             Command::Ping(cmd) => cmd.execute(conn).await,
             Command::Set(cmd) => cmd.execute(db, conn).await,
@@ -97,6 +103,7 @@ impl Command {
             Command::LLen(cmd) => cmd.execute(db, conn).await,
             Command::LRange(cmd) => cmd.execute(db, conn).await,
             Command::Type(cmd) => cmd.execute(db, conn).await,
+            Command::Info(cmd) => cmd.execute(conn).await,
             Command::Unknown(cmd) => {
                 conn.write_error_frame(format!("unknown command {cmd}").as_str());
                 Ok(())

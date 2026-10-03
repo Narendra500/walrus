@@ -719,3 +719,38 @@ async fn test_defensive_parsing_malformed_protocol() {
     let n = stream.read(&mut buffer).await.unwrap();
     assert_eq!(n, 0, "Server should close connection on malformed protocol");
 }
+
+#[tokio::test]
+async fn test_info_memory() {
+    let mut client = connect_client().await;
+
+    // Test INFO with no section (defaults to memory section)
+    let info_default = client.info(None).await.unwrap();
+    let info_default_str = std::str::from_utf8(&info_default).unwrap();
+    assert!(info_default_str.contains("# Memory"));
+    assert!(info_default_str.contains("used_memory:"));
+    assert!(info_default_str.contains("used_memory_rss:"));
+    assert!(info_default_str.contains("mem_fragmentation_ratio:"));
+    assert!(info_default_str.contains("mem_allocator:jemalloc"));
+
+    // Test INFO memory (explicit section)
+    let info_memory = client.info(Some(Bytes::from("memory"))).await.unwrap();
+    let info_memory_str = std::str::from_utf8(&info_memory).unwrap();
+    assert!(info_memory_str.contains("# Memory"));
+    assert!(info_memory_str.contains("used_memory:"));
+    assert!(info_memory_str.contains("used_memory_human:"));
+    assert!(info_memory_str.contains("used_memory_peak:"));
+    assert!(info_memory_str.contains("mem_internal_fragmentation_bytes:"));
+    assert!(info_memory_str.contains("mem_external_fragmentation_bytes:"));
+
+    // Test INFO case-insensitivity: MEMORY
+    let info_upper = client.info(Some(Bytes::from("MEMORY"))).await.unwrap();
+    let info_upper_str = std::str::from_utf8(&info_upper).unwrap();
+    assert!(info_upper_str.contains("# Memory"));
+
+    // Test INFO unrecognized section returns empty or non-memory
+    let info_other = client.info(Some(Bytes::from("cpu"))).await.unwrap();
+    let info_other_str = std::str::from_utf8(&info_other).unwrap();
+    assert!(!info_other_str.contains("# Memory"));
+}
+

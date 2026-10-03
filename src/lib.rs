@@ -2,10 +2,10 @@ pub mod connection;
 
 pub use connection::Connection;
 
-pub(crate) mod cmd;
-pub(crate) use cmd::Command;
+pub mod cmd;
+pub use cmd::Command;
 
-pub(crate) mod frame;
+pub mod frame;
 pub(crate) mod parse;
 
 pub mod server;

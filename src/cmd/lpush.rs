@@ -58,7 +58,7 @@ impl LPush {
     ///
     /// Returns the number of data elements in the array after insertion if successful or
     /// `WRONGTYPE` error if data item with `list_key` is not a list.
-    pub(crate) async fn execute(self, db: &Db, conn: &mut Connection) -> Result<(), WalrusError> {
+    pub async fn execute(self, db: &Db, conn: &mut Connection) -> Result<(), WalrusError> {
         let key = self.list_key;
 
         match self.data {
