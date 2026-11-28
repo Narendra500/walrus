@@ -1,4 +1,5 @@
 use std::{
+    cmp,
     collections::{
         VecDeque,
         vec_deque::{self, IntoIter},
@@ -8,7 +9,7 @@ use std::{
 
 use crate::{db::Data, errors::WalrusError};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ChunkedVec {
     chunks: VecDeque<VecDeque<Data>>,
     chunk_capacity: usize,
@@ -41,11 +42,12 @@ impl ChunkedVec {
     }
 
     /// Get a new list with given chunk capacity.
+    /// Minimum capacity is clamped to 1.
     pub(crate) fn with_chunk_capacity(chunk_capacity: usize) -> Self {
         let wrapper = VecDeque::new();
         Self {
             chunks: wrapper,
-            chunk_capacity,
+            chunk_capacity: cmp::max(1, chunk_capacity),
             length: 0,
         }
     }
@@ -98,7 +100,7 @@ impl ChunkedVec {
     /// Get immutable reference to the `Data` element at `index`.
     /// # Returns
     /// Reference to `Data` if index is within range else `WalrusError`.
-    pub(crate) fn get_at_index_ref(&self, mut index: usize) -> Result<&Data, WalrusError> {
+    pub(crate) fn get_at_index_ref(&self, index: usize) -> Result<&Data, WalrusError> {
         let Some((chunk_index, index)) = self.get_chunk_and_inner_index(index) else {
             return Err(WalrusError::IndexOutOfRange);
         };
@@ -168,10 +170,11 @@ impl ChunkedVec {
             // If value is to be inserted at the back of the chunk and right neighbor isn't full
             // then remove and push the last value of the target chunk to the front of the right neighbor and
             // then push the value to be inserted to the back of the target chunk.
-            else if index == self.len() - 1
+            else if index == self.chunks[chunk_index].len() - 1
                 && chunk_index != self.chunks.len() - 1
                 && self.chunks[chunk_index + 1].len() < self.chunk_capacity
             {
+                // SAFETY: chunk is full therefore contains atleast one element.
                 let value_to_shift_right = self.chunks[chunk_index].pop_back().unwrap();
                 self.chunks[chunk_index + 1].push_front(value_to_shift_right);
                 self.chunks[chunk_index].push_back(value);
@@ -414,6 +417,12 @@ impl ChunkedVec {
     }
 }
 
+impl PartialEq for ChunkedVec {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
 impl IntoIterator for ChunkedVec {
     type Item = Data;
     type IntoIter = std::iter::Flatten<vec_deque::IntoIter<VecDeque<Data>>>;
@@ -514,6 +523,10 @@ impl<'a> Iterator for Range<'a> {
             self.slice_a = s1;
             self.slice_b = s2;
         }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
     }
 }
 
