@@ -99,16 +99,9 @@ impl ChunkedVec {
     /// # Returns
     /// Reference to `Data` if index is within range else `WalrusError`.
     pub(crate) fn get_at_index_ref(&self, mut index: usize) -> Result<&Data, WalrusError> {
-        if self.len() <= index {
+        let Some((chunk_index, index)) = self.get_chunk_and_inner_index(index) else {
             return Err(WalrusError::IndexOutOfRange);
-        }
-
-        // Explore chunks from the front until the target chunk is found.
-        let mut chunk_index = 0;
-        while index >= self.chunks[chunk_index].len() {
-            index -= self.chunks[chunk_index].len();
-            chunk_index += 1;
-        }
+        };
 
         Ok(&self.chunks[chunk_index][index])
     }
@@ -223,28 +216,65 @@ impl ChunkedVec {
         Ok(())
     }
 
-    /// Checks current chunk can be merged with any immediate neighbouring chunk and merges if
+    /// Attempts to merge chunk at index `chunk_index` with it's next neighbour.
+    /// let N be the chunk at `chunk_index` and N+1 be its immediate next neighbour.
+    /// Merging happens if len(N) + len(N+1) is less than or equal to `MAX_CHUNK_CAPACITY`
+    ///
+    /// # Returns
+    /// `true` if successful else `false`.
+    fn merge_chunk_with_next_chunk(&mut self, chunk_index: usize) -> bool {
+        if self.chunks.len() == 1 || chunk_index >= self.chunks.len().saturating_sub(1) {
+            return false;
+        }
+
+        let cur_len = self.chunks[chunk_index].len();
+        let next_len = self.chunks[chunk_index + 1].len();
+
+        if cur_len + next_len <= self.chunk_capacity {
+            // SAFETY: chunk index boundries checked at the beginning of the function.
+            let mut next_chunk = self.chunks.remove(chunk_index + 1).unwrap();
+            self.chunks[chunk_index].append(&mut next_chunk);
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /// Attempts to merge chunk at index `chunk_index` with it's previous neighbour.
+    /// let N be the chunk at `chunk_index` and N-1 be its immediate previous neighbour.
+    /// Merging happens if len(N) + len(N-1) is less than or equal to `MAX_CHUNK_CAPACITY`
+    ///
+    /// # Returns
+    /// `true` if successful else `false`.
+    fn merge_chunk_with_prev_chunk(&mut self, chunk_index: usize) -> bool {
+        if self.chunks.len() == 1 || chunk_index == 0 {
+            return false;
+        }
+
+        let cur_len = self.chunks[chunk_index].len();
+        let prev_len = self.chunks[chunk_index - 1].len();
+
+        if prev_len + cur_len <= self.chunk_capacity {
+            // SAFETY: chunk index boundries checked at the beginning of the function.
+            let mut cur_chunk = self.chunks.remove(chunk_index).unwrap();
+            self.chunks[chunk_index - 1].append(&mut cur_chunk);
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /// Checks if current chunk can be merged with any immediate neighbouring chunk and merges if
     /// possible.
     /// let N be the chunk at `chunk_index` and N-1 and N+1 be its immediate neighbours.
     /// Merging happens if len(N) + (len(N-1) OR len(N+1)) less than or equal to `MAX_CHUNK_CAPACITY`
     fn merge_chunks(&mut self, chunk_index: usize) {
-        // Only merges middle chunks.
-        if chunk_index == 0 || chunk_index >= self.len() - 1 {
+        if self.merge_chunk_with_prev_chunk(chunk_index) {
             return;
         }
-
-        let prev_len = self.chunks[chunk_index - 1].len();
-        let cur_len = self.chunks[chunk_index].len();
-        let next_len = self.chunks[chunk_index + 1].len();
-
-        // chunk_index boundries verified at the start of the function so unwrap is safe.
-        if prev_len + cur_len <= self.chunk_capacity {
-            let mut cur_chunk = self.chunks.remove(chunk_index).unwrap();
-            self.chunks[chunk_index - 1].append(&mut cur_chunk);
-        } else if cur_len + next_len <= self.chunk_capacity {
-            let mut next_chunk = self.chunks.remove(chunk_index + 1).unwrap();
-            self.chunks[chunk_index].append(&mut next_chunk);
-        }
+        self.merge_chunk_with_next_chunk(chunk_index);
     }
 
     /// Removes the last element of the list and returns it or `None` if list is empty.
@@ -317,12 +347,9 @@ impl ChunkedVec {
 
     /// Appends the values of `other` into `self` consuming `other`.
     pub(crate) fn append(&mut self, other: VecDeque<Data>) {
-        let other_len = other.len();
         for value in other.into_iter() {
             self.push_back(value);
         }
-
-        self.length += other_len;
     }
 
     /// Immutable iterator across all elements in all chunks from front to back.
