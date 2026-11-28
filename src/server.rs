@@ -148,7 +148,16 @@ impl Handler {
 
             let cmd = Command::from_frame(frame)?;
 
-            cmd.execute(&self.db, &mut self.connection).await?;
+            let result = cmd.execute(&self.db, &mut self.connection).await;
+
+            if let Err(e) = result {
+                match e {
+                    WalrusError::Internal(err) => return Err(WalrusError::Internal(err)),
+                    err => self
+                        .connection
+                        .write_error_frame(WalrusError::get_msg(&err)),
+                }
+            }
 
             // Flush the write buffer if there are no more pipelined commands
             // already buffered.

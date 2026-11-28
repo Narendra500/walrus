@@ -32,8 +32,7 @@ pub struct Range<'a> {
 impl ChunkedVec {
     /// Get a new list with chunk capacity of 512 elements.
     pub(crate) fn new() -> Self {
-        let mut wrapper = VecDeque::with_capacity(1);
-        wrapper.push_back(VecDeque::with_capacity(512));
+        let wrapper = VecDeque::new();
         Self {
             chunks: wrapper,
             chunk_capacity: 512,
@@ -43,8 +42,7 @@ impl ChunkedVec {
 
     /// Get a new list with given chunk capacity.
     pub(crate) fn with_chunk_capacity(chunk_capacity: usize) -> Self {
-        let mut wrapper = VecDeque::with_capacity(1);
-        wrapper.push_back(VecDeque::with_capacity(chunk_capacity));
+        let wrapper = VecDeque::new();
         Self {
             chunks: wrapper,
             chunk_capacity,
@@ -78,7 +76,7 @@ impl ChunkedVec {
 
         // Explore chunks from the front until the target chunk is found.
         let mut chunk_index = 0;
-        while index > self.chunks[chunk_index].len() {
+        while index >= self.chunks[chunk_index].len() {
             index -= self.chunks[chunk_index].len();
             chunk_index += 1;
         }
@@ -107,7 +105,7 @@ impl ChunkedVec {
 
         // Explore chunks from the front until the target chunk is found.
         let mut chunk_index = 0;
-        while index > self.chunks[chunk_index].len() {
+        while index >= self.chunks[chunk_index].len() {
             index -= self.chunks[chunk_index].len();
             chunk_index += 1;
         }

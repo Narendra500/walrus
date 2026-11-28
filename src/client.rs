@@ -5,7 +5,7 @@ use tokio::net::{TcpStream, ToSocketAddrs};
 
 use crate::{
     Connection,
-    cmd::{BLPop, Get, LLen, LPop, LPush, LRange, Ping, RPush, Set, Type},
+    cmd::{BLPop, Get, Info, LLen, LPop, LPush, LRange, Ping, RPush, Set, Type},
     db::Data,
     errors::WalrusError,
     frame::Frame,
@@ -271,6 +271,25 @@ impl Client {
             match response {
                 Frame::Simple(value) => Ok(Bytes::from(value)),
                 Frame::Bulk(value) => Ok(value),
+                Frame::Error(err) => Err(err.into()),
+                _ => Err("Invalid response by server".into()),
+            }
+        } else {
+            Err("No response from server".into())
+        }
+    }
+
+    /// `Info` command to get information and statistics about the server.
+    /// Takes an optional section argument (e.g., `Some(Bytes::from("memory"))`).
+    /// Returns bulk bytes containing the info response.
+    pub async fn info(&mut self, section: Option<Bytes>) -> Result<Bytes, WalrusError> {
+        let frame = Info::new(section).into_frame();
+        self.connection.write_frame(&frame);
+
+        if let Some(response) = self.connection.read_frame().await? {
+            match response {
+                Frame::Bulk(value) => Ok(value),
+                Frame::Simple(value) => Ok(Bytes::from(value)),
                 Frame::Error(err) => Err(err.into()),
                 _ => Err("Invalid response by server".into()),
             }

@@ -19,6 +19,7 @@ dashmap = "6.2.1"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "0.7"
+tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats"] }
 
 [profile.release]
 debug = true
@@ -29,7 +30,4 @@ lto = true
 inherits = "release"
 debug = true
 strip = false
-
-[dev-dependencies]
-tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats"] }
 
