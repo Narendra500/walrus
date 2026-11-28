@@ -42,12 +42,12 @@ impl ChunkedVec {
     }
 
     /// Get a new list with given chunk capacity.
-    /// Minimum capacity is clamped to 1.
+    /// Minimum capacity is clamped to 2.
     pub(crate) fn with_chunk_capacity(chunk_capacity: usize) -> Self {
         let wrapper = VecDeque::new();
         Self {
             chunks: wrapper,
-            chunk_capacity: cmp::max(1, chunk_capacity),
+            chunk_capacity: cmp::max(2, chunk_capacity),
             length: 0,
         }
     }
@@ -381,12 +381,12 @@ impl ChunkedVec {
     {
         let start = match bounds.start_bound() {
             Bound::Included(&s) => s,
-            Bound::Excluded(&s) => s + 1,
+            Bound::Excluded(&s) => s.saturating_add(1),
             Bound::Unbounded => 0,
         };
 
         let end = match bounds.end_bound() {
-            Bound::Included(&e) => (e + 1).min(self.length),
+            Bound::Included(&e) => (e.saturating_add(1)).min(self.length),
             Bound::Excluded(&e) => e.min(self.length),
             Bound::Unbounded => self.length,
         };
