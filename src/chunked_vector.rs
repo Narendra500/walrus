@@ -4,6 +4,7 @@ use std::{
         VecDeque,
         vec_deque::{self, IntoIter},
     },
+    iter::FusedIterator,
     ops::{Bound, RangeBounds},
 };
 
@@ -495,39 +496,86 @@ impl<'a> Iterator for DrainFront<'a> {
             return None;
         }
 
+        // Check if current extracted chunk has any items left if yes return it.
+        if let Some(ref mut iter) = self.current_iter {
+            if let Some(item) = iter.next() {
+                self.remaining_to_drain -= 1;
+                return Some(item);
+            }
+            self.current_iter = None;
+        }
+
         loop {
-            // Check if current extracted chunk has any items left if yes return it.
-            if let Some(ref mut iter) = self.current_iter {
+            // Current chunk exhausted or None; inspect next node.
+            let front = self.chunked_vec.chunks.front_mut().expect(
+                "remaining_to_drain > 0 with no detached chunk implies at least one chunk remains.",
+            );
+
+            // Partial chunk: pop directly.
+            if self.remaining_to_drain < front.len() {
+                let item = front.pop_front().expect(
+                    "front.len() > remaining_to_drain > 0 implies front chunk is non-empty",
+                );
+                self.chunked_vec.length -= 1;
+                self.remaining_to_drain -= 1;
+                return Some(item);
+            }
+            // Entire chunk fits in remaining count so take the entire chunk.
+            else {
+                let full_chunk =
+                    self.chunked_vec.chunks.pop_front().expect(
+                        "front chunk presence was just verified via chunks.front_mut() above.",
+                    );
+                self.chunked_vec.length -= full_chunk.len();
+
+                let mut iter = full_chunk.into_iter();
                 if let Some(item) = iter.next() {
                     self.remaining_to_drain -= 1;
-                    self.chunked_vec.length -= 1;
+                    if iter.len() > 0 {
+                        self.current_iter = Some(iter);
+                    }
                     return Some(item);
                 }
+                // Empty chunk (if any existed); continue to the next chunk.
             }
+        }
+    }
 
-            // Current chunk exhausted or None; inspect next node.
-            let front_chunk = self
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining_to_drain, Some(self.remaining_to_drain))
+    }
+}
+
+impl ExactSizeIterator for DrainFront<'_> {}
+impl FusedIterator for DrainFront<'_> {}
+
+impl<'a> Drop for DrainFront<'a> {
+    fn drop(&mut self) {
+        // Elements in `current_iter` are already detached and subtracted from `length`;
+        // dropping the `current_iter` field automatically drops them.
+        let already_detached = self.current_iter.as_ref().map_or(0, ExactSizeIterator::len);
+        let mut to_remove = self.remaining_to_drain - already_detached;
+        self.remaining_to_drain = 0;
+
+        while to_remove > 0 {
+            let front = self
                 .chunked_vec
                 .chunks
-                .front()
-                .expect("Expected ChunkedVec to have more chunks");
+                .front_mut()
+                .expect("to_remove > 0 implies remaining elements still exists in chunks.");
 
-            // Entire chunk fits in remaining count so take the entire chunk.
-            if self.remaining_to_drain >= front_chunk.len() {
-                let full_chunk = self.chunked_vec.chunks.pop_front().unwrap();
-                self.current_iter = Some(full_chunk.into_iter());
-            }
-            // Only need a partial slice of this chunk so drain the chunk until remaining count.
-            else {
-                let count = self.remaining_to_drain;
-                let partial: VecDeque<Data> = self
-                    .chunked_vec
-                    .chunks
-                    .front_mut()
-                    .expect("Expected ChunkedVec to have more chunks")
-                    .drain(0..count)
-                    .collect();
-                self.current_iter = Some(partial.into_iter());
+            if to_remove < front.len() {
+                self.chunked_vec.length -= to_remove;
+                front.drain(..to_remove);
+                break;
+            } else {
+                let full_chunk =
+                    self.chunked_vec.chunks.pop_front().expect(
+                        "front chunk presence was just verified via chunks.front_mut() above.",
+                    );
+                self.chunked_vec.length -= full_chunk.len();
+                to_remove -= full_chunk.len();
+                drop(full_chunk);
             }
         }
     }
@@ -576,12 +624,6 @@ impl<'a> Iterator for Range<'a> {
 }
 
 impl<'a> ExactSizeIterator for Range<'a> {}
-
-impl<'a> Drop for DrainFront<'a> {
-    fn drop(&mut self) {
-        for _ in self.by_ref() {}
-    }
-}
 
 /// Slice VecDeque into two contiguous ring-buffer slices sliced from offset(Inclusive).
 fn slice_vecdeque(deque: &VecDeque<Data>, offset: usize) -> (&[Data], &[Data]) {
