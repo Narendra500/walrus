@@ -55,15 +55,15 @@ impl ChunkedVec {
 
     /// Returns the number of elements in the `ChunkedVec` instance.
     pub fn len(&self) -> usize {
-        return self.length;
+        self.length
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        return self.length == 0;
+        self.length == 0
     }
 
     fn is_chunk_full(&self, chunk: &VecDeque<Data>) -> bool {
-        return chunk.len() == self.chunk_capacity;
+        chunk.len() == self.chunk_capacity
     }
 
     /// Locate the `(chunk_index, inner_index)` for `index` by scanning from the
@@ -156,6 +156,11 @@ impl ChunkedVec {
     /// # Returns
     /// `Walrus::IndexOutOfRange` error if given index exceeds list capacity else `Ok(())`
     pub(crate) fn insert(&mut self, index: usize, value: Data) -> Result<(), WalrusError> {
+        if index == self.length {
+            self.push_back(value);
+            return Ok(());
+        }
+
         // return if index out of range.
         let Some((chunk_index, index)) = self.get_chunk_and_inner_index(index) else {
             return Err(WalrusError::IndexOutOfRange);
@@ -255,7 +260,7 @@ impl ChunkedVec {
             return true;
         }
 
-        return false;
+        false
     }
 
     /// Attempts to merge chunk at index `chunk_index` with it's previous neighbour.
@@ -280,7 +285,7 @@ impl ChunkedVec {
             return true;
         }
 
-        return false;
+        false
     }
 
     /// Checks if current chunk can be merged with any immediate neighbouring chunk and merges if
