@@ -65,25 +65,37 @@ impl ChunkedVec {
         return chunk.len() == self.chunk_capacity;
     }
 
-    /// Walk through the list from the front chunk to last until the correct chunk is found for the
-    /// index.
-    ///
-    /// # Returns
-    ///
-    /// Some((chunk_index, index inside chunk)) if successfull else None
-    fn get_chunk_and_inner_index(&self, mut index: usize) -> Option<(usize, usize)> {
-        if self.len() <= index {
+    /// Locate the `(chunk_index, inner_index)` for `index` by scanning from the
+    /// closer end of the chunk list.
+    fn get_chunk_and_inner_index(&self, index: usize) -> Option<(usize, usize)> {
+        if index >= self.length {
             return None;
         }
 
-        // Explore chunks from the front until the target chunk is found.
-        let mut chunk_index = 0;
-        while index >= self.chunks[chunk_index].len() {
-            index -= self.chunks[chunk_index].len();
-            chunk_index += 1;
+        if index < self.length / 2 {
+            // Scan forward from the front chunk.
+            let mut remaining = index;
+            for (chunk_idx, chunk) in self.chunks.iter().enumerate() {
+                let chunk_len = chunk.len();
+                if remaining < chunk_len {
+                    return Some((chunk_idx, remaining));
+                }
+                remaining -= chunk_len;
+            }
+        } else {
+            // Scan backward from the back chunk.
+            // `dist_from_end` is 1-based (1 for the last element).
+            let mut dist_from_end = self.length - index;
+            for (chunk_idx, chunk) in self.chunks.iter().enumerate().rev() {
+                let chunk_len = chunk.len();
+                if dist_from_end <= chunk_len {
+                    return Some((chunk_idx, chunk_len - dist_from_end));
+                }
+                dist_from_end -= chunk_len;
+            }
         }
 
-        Some((chunk_index, index))
+        unreachable!("self.length is out of sync with chunk lengths");
     }
 
     /// Get `Data` element at `index`.
@@ -108,8 +120,9 @@ impl ChunkedVec {
         Ok(&self.chunks[chunk_index][index])
     }
 
+    /// Appends an owned `Data` element to the front of the first chunk.
     pub(crate) fn push_front(&mut self, value: Data) {
-        // If either the back chunk is full or doesn't exist, push a new empty chunk to the back
+        // If either the front chunk is full or doesn't exist, push a new empty chunk to the front
         // with self.chunk_capacity.
         if self.chunks.front().map_or(true, |c| self.is_chunk_full(c)) {
             self.chunks
@@ -221,7 +234,7 @@ impl ChunkedVec {
 
     /// Attempts to merge chunk at index `chunk_index` with it's next neighbour.
     /// let N be the chunk at `chunk_index` and N+1 be its immediate next neighbour.
-    /// Merging happens if len(N) + len(N+1) is less than or equal to `MAX_CHUNK_CAPACITY`
+    /// Merging happens if len(N) + len(N+1) is less than or equal to `MAX_CHUNK_CAPACITY * 3/4`
     ///
     /// # Returns
     /// `true` if successful else `false`.
@@ -233,7 +246,7 @@ impl ChunkedVec {
         let cur_len = self.chunks[chunk_index].len();
         let next_len = self.chunks[chunk_index + 1].len();
 
-        if cur_len + next_len <= self.chunk_capacity {
+        if cur_len + next_len <= self.chunk_capacity * 3 / 4 {
             // SAFETY: chunk index boundries checked at the beginning of the function.
             let mut next_chunk = self.chunks.remove(chunk_index + 1).unwrap();
             self.chunks[chunk_index].append(&mut next_chunk);
@@ -246,7 +259,7 @@ impl ChunkedVec {
 
     /// Attempts to merge chunk at index `chunk_index` with it's previous neighbour.
     /// let N be the chunk at `chunk_index` and N-1 be its immediate previous neighbour.
-    /// Merging happens if len(N) + len(N-1) is less than or equal to `MAX_CHUNK_CAPACITY`
+    /// Merging happens if len(N) + len(N-1) is less than or equal to `MAX_CHUNK_CAPACITY * 3/4`
     ///
     /// # Returns
     /// `true` if successful else `false`.
@@ -258,7 +271,7 @@ impl ChunkedVec {
         let cur_len = self.chunks[chunk_index].len();
         let prev_len = self.chunks[chunk_index - 1].len();
 
-        if prev_len + cur_len <= self.chunk_capacity {
+        if prev_len + cur_len <= self.chunk_capacity * 3 / 4 {
             // SAFETY: chunk index boundries checked at the beginning of the function.
             let mut cur_chunk = self.chunks.remove(chunk_index).unwrap();
             self.chunks[chunk_index - 1].append(&mut cur_chunk);
@@ -348,10 +361,42 @@ impl ChunkedVec {
         Ok(data)
     }
 
-    /// Appends the values of `other` into `self` consuming `other`.
-    pub(crate) fn append(&mut self, other: VecDeque<Data>) {
-        for value in other.into_iter() {
-            self.push_back(value);
+    /// Appends all elements of `other` to the back of `self`, consuming `other`.
+    pub(crate) fn append(&mut self, mut other: VecDeque<Data>) {
+        if other.is_empty() {
+            return;
+        }
+
+        self.length += other.len();
+
+        // Top off the current back chunk if it has remaining capacity.
+        if let Some(back) = self.chunks.back_mut() {
+            let space = self.chunk_capacity.saturating_sub(back.len());
+            if space > 0 {
+                if other.len() <= space {
+                    back.append(&mut other);
+                    return;
+                }
+                back.extend(other.drain(..space));
+            }
+        }
+
+        // Fast path: move `other` directly as a chunk without copying.
+        // unless its backing is oversized for a single chunk.
+        if other.len() <= self.chunk_capacity && other.capacity() <= self.chunk_capacity {
+            self.chunks.push_back(other);
+            return;
+        }
+
+        // Bulk-split remaining elements into full chunks.
+        let needed_chunks = other.len().div_ceil(self.chunk_capacity);
+        self.chunks.reserve(needed_chunks);
+
+        while !other.is_empty() {
+            let take = self.chunk_capacity.min(other.len());
+            let mut chunk = VecDeque::with_capacity(self.chunk_capacity);
+            chunk.extend(other.drain(..take));
+            self.chunks.push_back(chunk);
         }
     }
 
