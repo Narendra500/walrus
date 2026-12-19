@@ -20,11 +20,10 @@ use tokio::{
 use crate::{chunked_vector::ChunkedVec, errors::WalrusError, frame::Frame, parse};
 
 /// Data stored in an entry.
-/// Can be Bytes, Simple String or an Vec<Data>
 #[derive(Clone, Debug, PartialEq)]
 pub enum Data {
     Bytes(Bytes),
-    Array(ChunkedVec),
+    Array(ChunkedVec<Data>),
     String(Bytes),
     Integer(i64),
     Double(f64),

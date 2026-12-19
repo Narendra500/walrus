@@ -4,36 +4,51 @@ use std::{
         VecDeque,
         vec_deque::{self, IntoIter},
     },
+    error::Error,
+    fmt,
     iter::FusedIterator,
-    ops::{Bound, RangeBounds},
+    ops::{Bound, Index, IndexMut, RangeBounds},
 };
 
-use crate::{db::Data, errors::WalrusError};
+/// Error returned when an index exceeds the valid bounds for insertion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexOutOfRange;
+
+impl fmt::Display for IndexOutOfRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("index out of range")
+    }
+}
+
+impl Error for IndexOutOfRange {}
 
 #[derive(Clone, Debug)]
-pub struct ChunkedVec {
-    chunks: VecDeque<VecDeque<Data>>,
+pub struct ChunkedVec<T> {
+    chunks: VecDeque<VecDeque<T>>,
     chunk_capacity: usize,
     length: usize,
 }
 
-pub struct DrainFront<'a> {
-    chunked_vec: &'a mut ChunkedVec,
-    current_iter: Option<IntoIter<Data>>,
+pub struct DrainFront<'a, T> {
+    chunked_vec: &'a mut ChunkedVec<T>,
+    current_iter: Option<IntoIter<T>>,
     remaining_to_drain: usize,
 }
 
-pub struct Range<'a> {
-    chunked_vec: &'a ChunkedVec,
-    current_chunk_idx: usize,
-    slice_a: &'a [Data],
-    slice_b: &'a [Data],
+pub struct Range<'a, T> {
+    chunked_vec: &'a ChunkedVec<T>,
+    front_chunk_idx: usize,
+    front_slice_a: &'a [T],
+    front_slice_b: &'a [T],
+    back_chunk_idx: usize,
+    back_slice_a: &'a [T],
+    back_slice_b: &'a [T],
     remaining: usize,
 }
 
-impl ChunkedVec {
+impl<T> ChunkedVec<T> {
     /// Get a new list with chunk capacity of 512 elements.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let wrapper = VecDeque::new();
         Self {
             chunks: wrapper,
@@ -44,7 +59,7 @@ impl ChunkedVec {
 
     /// Get a new list with given chunk capacity.
     /// Minimum capacity is clamped to 2.
-    pub(crate) fn with_chunk_capacity(chunk_capacity: usize) -> Self {
+    pub fn with_chunk_capacity(chunk_capacity: usize) -> Self {
         let wrapper = VecDeque::new();
         Self {
             chunks: wrapper,
@@ -58,11 +73,22 @@ impl ChunkedVec {
         self.length
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.length == 0
     }
 
-    fn is_chunk_full(&self, chunk: &VecDeque<Data>) -> bool {
+    /// Returns the configured maximum number of elements per chunk.
+    pub fn chunk_capacity(&self) -> usize {
+        self.chunk_capacity
+    }
+
+    /// Removes all elements from the `ChunkedVec`.
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.length = 0;
+    }
+
+    fn is_chunk_full(&self, chunk: &VecDeque<T>) -> bool {
         chunk.len() == self.chunk_capacity
     }
 
@@ -99,30 +125,40 @@ impl ChunkedVec {
         unreachable!("self.length is out of sync with chunk lengths");
     }
 
-    /// Get `Data` element at `index`.
-    /// # Returns
-    /// `Data` if index is within range else `WalrusError`.
-    pub(crate) fn get_at_index(&self, index: usize) -> Result<Data, WalrusError> {
-        let Some((chunk_index, index)) = self.get_chunk_and_inner_index(index) else {
-            return Err(WalrusError::IndexOutOfRange);
-        };
-
-        Ok(self.chunks[chunk_index][index].clone())
+    /// Returns an immutable reference to the element at `index`, or `None` if out of bounds.
+    pub fn get(&self, index: usize) -> Option<&T> {
+        let (chunk_index, inner_index) = self.get_chunk_and_inner_index(index)?;
+        Some(&self.chunks[chunk_index][inner_index])
     }
 
-    /// Get immutable reference to the `Data` element at `index`.
-    /// # Returns
-    /// Reference to `Data` if index is within range else `WalrusError`.
-    pub(crate) fn get_at_index_ref(&self, index: usize) -> Result<&Data, WalrusError> {
-        let Some((chunk_index, index)) = self.get_chunk_and_inner_index(index) else {
-            return Err(WalrusError::IndexOutOfRange);
-        };
-
-        Ok(&self.chunks[chunk_index][index])
+    /// Returns a mutable reference to the element at `index`, or `None` if out of bounds.
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        let (chunk_index, inner_index) = self.get_chunk_and_inner_index(index)?;
+        Some(&mut self.chunks[chunk_index][inner_index])
     }
 
-    /// Appends an owned `Data` element to the front of the first chunk.
-    pub(crate) fn push_front(&mut self, value: Data) {
+    /// Returns an immutable reference to the first element, or `None` if empty.
+    pub fn front(&self) -> Option<&T> {
+        self.chunks.front().and_then(|c| c.front())
+    }
+
+    /// Returns a mutable reference to the first element, or `None` if empty.
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.chunks.front_mut().and_then(|c| c.front_mut())
+    }
+
+    /// Returns an immutable reference to the last element, or `None` if empty.
+    pub fn back(&self) -> Option<&T> {
+        self.chunks.back().and_then(|c| c.back())
+    }
+
+    /// Returns a mutable reference to the last element, or `None` if empty.
+    pub fn back_mut(&mut self) -> Option<&mut T> {
+        self.chunks.back_mut().and_then(|c| c.back_mut())
+    }
+
+    /// Appends an owned element to the front of the first chunk.
+    pub fn push_front(&mut self, value: T) {
         // If either the front chunk is full or doesn't exist, push a new empty chunk to the front
         // with self.chunk_capacity.
         if self.chunks.front().map_or(true, |c| self.is_chunk_full(c)) {
@@ -136,8 +172,8 @@ impl ChunkedVec {
         self.chunks.front_mut().unwrap().push_front(value);
     }
 
-    /// Appends an owned `Data` element to the back of the last chunk.
-    pub(crate) fn push_back(&mut self, value: Data) {
+    /// Appends an owned element to the back of the last chunk.
+    pub fn push_back(&mut self, value: T) {
         // If either the back chunk is full or doesn't exist, push a new empty chunk to the back
         // with self.chunk_capacity.
         if self.chunks.back().map_or(true, |c| self.is_chunk_full(c)) {
@@ -151,27 +187,25 @@ impl ChunkedVec {
         self.chunks.back_mut().unwrap().push_back(value);
     }
 
-    /// Insert a value at the given index by shifting element present at the index to right.
+    /// Insert a value at the given index by shifting elements at and after `index` to the right.
     ///
     /// # Returns
-    /// `Walrus::IndexOutOfRange` error if given index exceeds list capacity else `Ok(())`
-    pub(crate) fn insert(&mut self, index: usize, value: Data) -> Result<(), WalrusError> {
+    /// `Err(IndexOutOfRange)` if `index > self.len()`, else `Ok(())`.
+    pub fn insert(&mut self, index: usize, value: T) -> Result<(), IndexOutOfRange> {
         if index == self.length {
             self.push_back(value);
             return Ok(());
         }
 
-        // return if index out of range.
+        // Return if index is out of range.
         let Some((chunk_index, index)) = self.get_chunk_and_inner_index(index) else {
-            return Err(WalrusError::IndexOutOfRange);
+            return Err(IndexOutOfRange);
         };
 
         // If target chunk has enough space.
         if self.chunks[chunk_index].len() < self.chunk_capacity {
             if index == 0 {
                 self.chunks[chunk_index].push_front(value);
-            } else if index == self.chunks[chunk_index].len() {
-                self.chunks[chunk_index].push_back(value);
             } else {
                 self.chunks[chunk_index].insert(index, value);
             }
@@ -238,9 +272,9 @@ impl ChunkedVec {
         Ok(())
     }
 
-    /// Attempts to merge chunk at index `chunk_index` with it's next neighbour.
-    /// let N be the chunk at `chunk_index` and N+1 be its immediate next neighbour.
-    /// Merging happens if len(N) + len(N+1) is less than or equal to `MAX_CHUNK_CAPACITY * 3/4`
+    /// Attempts to merge chunk at index `chunk_index` with its next neighbour.
+    /// Let N be the chunk at `chunk_index` and N+1 be its immediate next neighbour.
+    /// Merging happens if `len(N) + len(N+1) <= chunk_capacity * 3 / 4`.
     ///
     /// # Returns
     /// `true` if successful else `false`.
@@ -263,9 +297,9 @@ impl ChunkedVec {
         false
     }
 
-    /// Attempts to merge chunk at index `chunk_index` with it's previous neighbour.
-    /// let N be the chunk at `chunk_index` and N-1 be its immediate previous neighbour.
-    /// Merging happens if len(N) + len(N-1) is less than or equal to `MAX_CHUNK_CAPACITY * 3/4`
+    /// Attempts to merge chunk at index `chunk_index` with its previous neighbour.
+    /// Let N be the chunk at `chunk_index` and N-1 be its immediate previous neighbour.
+    /// Merging happens if `len(N) + len(N-1) <= chunk_capacity * 3 / 4`.
     ///
     /// # Returns
     /// `true` if successful else `false`.
@@ -290,8 +324,6 @@ impl ChunkedVec {
 
     /// Checks if current chunk can be merged with any immediate neighbouring chunk and merges if
     /// possible.
-    /// let N be the chunk at `chunk_index` and N-1 and N+1 be its immediate neighbours.
-    /// Merging happens if len(N) + (len(N-1) OR len(N+1)) less than or equal to `MAX_CHUNK_CAPACITY`
     fn merge_chunks(&mut self, chunk_index: usize) {
         if self.merge_chunk_with_prev_chunk(chunk_index) {
             return;
@@ -300,11 +332,11 @@ impl ChunkedVec {
     }
 
     /// Removes the last element of the list and returns it or `None` if list is empty.
-    pub(crate) fn pop_back(&mut self) -> Option<Data> {
+    pub fn pop_back(&mut self) -> Option<T> {
         if self.is_empty() {
             None
         } else {
-            // unwrap safe as list isn't empty and back should contain atleast one `Data` element as
+            // unwrap safe as list isn't empty and back should contain atleast one element as
             // empty back chunks are dropped.
             let data = self.chunks.back_mut().unwrap().pop_back();
 
@@ -319,11 +351,11 @@ impl ChunkedVec {
     }
 
     /// Removes the first element of the list and returns it or `None` if list is empty.
-    pub(crate) fn pop_front(&mut self) -> Option<Data> {
+    pub fn pop_front(&mut self) -> Option<T> {
         if self.is_empty() {
             None
         } else {
-            // unwrap safe as list isn't empty and front should contain atleast one `Data` element as
+            // unwrap safe as list isn't empty and front should contain atleast one element as
             // empty front chunks are dropped.
             let data = self.chunks.front_mut().unwrap().pop_front();
 
@@ -337,12 +369,9 @@ impl ChunkedVec {
         }
     }
 
-    /// Removes and returns the element at the index if index is in range else
-    /// `WalrusError::IndexOutOfRange` error is returned.
-    pub(crate) fn remove(&mut self, index: usize) -> Result<Data, WalrusError> {
-        let Some((chunk_index, index)) = self.get_chunk_and_inner_index(index) else {
-            return Err(WalrusError::IndexOutOfRange);
-        };
+    /// Removes and returns the element at `index`, or `None` if `index` is out of bounds.
+    pub fn remove(&mut self, index: usize) -> Option<T> {
+        let (chunk_index, index) = self.get_chunk_and_inner_index(index)?;
 
         let chunk = &mut self.chunks[chunk_index];
         let data;
@@ -364,11 +393,11 @@ impl ChunkedVec {
             self.merge_chunks(chunk_index);
         }
 
-        Ok(data)
+        Some(data)
     }
 
     /// Appends all elements of `other` to the back of `self`, consuming `other`.
-    pub(crate) fn append(&mut self, mut other: VecDeque<Data>) {
+    pub fn append(&mut self, mut other: VecDeque<T>) {
         if other.is_empty() {
             return;
         }
@@ -407,17 +436,17 @@ impl ChunkedVec {
     }
 
     /// Immutable iterator across all elements in all chunks from front to back.
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Data> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &T> {
         self.chunks.iter().flatten()
     }
 
     /// Mutable iterator across all elements in all chunks from front to back.
-    pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Data> {
+    pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
         self.chunks.iter_mut().flatten()
     }
 
     /// Drain the count number of elements from the front of the list by taking ownership of them.
-    pub fn drain_front(&mut self, count: usize) -> DrainFront<'_> {
+    pub fn drain_front(&mut self, count: usize) -> DrainFront<'_, T> {
         let actual_count = count.min(self.length);
         DrainFront {
             chunked_vec: self,
@@ -426,7 +455,7 @@ impl ChunkedVec {
         }
     }
 
-    pub fn range<R>(&self, bounds: R) -> Range<'_>
+    pub fn range<R>(&self, bounds: R) -> Range<'_, T>
     where
         R: RangeBounds<usize>,
     {
@@ -445,56 +474,135 @@ impl ChunkedVec {
         if start >= end {
             return Range {
                 chunked_vec: self,
-                current_chunk_idx: self.chunks.len(),
-                slice_a: &[],
-                slice_b: &[],
+                front_chunk_idx: self.chunks.len(),
+                front_slice_a: &[],
+                front_slice_b: &[],
+                back_chunk_idx: 0,
+                back_slice_a: &[],
+                back_slice_b: &[],
                 remaining: 0,
             };
         }
 
         let remaining = end - start;
-        let (chunk_index, index) = self
+        let (front_chunk_idx, front_offset) = self
             .get_chunk_and_inner_index(start)
             .expect("Index within bounds expected valid chunk_index and offset");
-        let (slice_a, slice_b) = slice_vecdeque(&self.chunks[chunk_index], index);
+        let (front_slice_a, front_slice_b) =
+            slice_vecdeque_from(&self.chunks[front_chunk_idx], front_offset);
+
+        let (back_chunk_idx, last_offset) = self
+            .get_chunk_and_inner_index(end - 1)
+            .expect("Index within bounds expected valid chunk_index and offset");
+        let (back_slice_a, back_slice_b) =
+            slice_vecdeque_to(&self.chunks[back_chunk_idx], last_offset + 1);
 
         Range {
             chunked_vec: self,
-            current_chunk_idx: chunk_index,
-            slice_a,
-            slice_b,
+            front_chunk_idx,
+            front_slice_a,
+            front_slice_b,
+            back_chunk_idx,
+            back_slice_a,
+            back_slice_b,
             remaining,
         }
     }
 }
 
-impl PartialEq for ChunkedVec {
+impl<T> Default for ChunkedVec<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: PartialEq> PartialEq for ChunkedVec<T> {
     fn eq(&self, other: &Self) -> bool {
         self.len() == other.len() && self.iter().eq(other.iter())
     }
 }
 
-impl IntoIterator for ChunkedVec {
-    type Item = Data;
-    type IntoIter = std::iter::Flatten<vec_deque::IntoIter<VecDeque<Data>>>;
+impl<T: Eq> Eq for ChunkedVec<T> {}
+
+impl<T> Index<usize> for ChunkedVec<T> {
+    type Output = T;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("index out of bounds")
+    }
+}
+
+impl<T> IndexMut<usize> for ChunkedVec<T> {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.get_mut(index).expect("index out of bounds")
+    }
+}
+
+impl<T> Extend<T> for ChunkedVec<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let mut iter = iter.into_iter();
+
+        // Top off the current back chunk if it has remaining capacity.
+        if let Some(back) = self.chunks.back_mut() {
+            let space = self.chunk_capacity.saturating_sub(back.len());
+            if space > 0 {
+                let before = back.len();
+                back.extend(iter.by_ref().take(space));
+                self.length += back.len() - before;
+                if back.len() < self.chunk_capacity {
+                    return;
+                }
+            }
+        }
+
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.chunks.reserve(lower.div_ceil(self.chunk_capacity));
+        }
+
+        while let Some(first) = iter.next() {
+            let mut chunk = VecDeque::with_capacity(self.chunk_capacity);
+            chunk.push_back(first);
+            chunk.extend(iter.by_ref().take(self.chunk_capacity - 1));
+            self.length += chunk.len();
+            self.chunks.push_back(chunk);
+        }
+    }
+}
+
+impl<T> FromIterator<T> for ChunkedVec<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut chunked_vec = Self::new();
+        chunked_vec.extend(iter);
+        chunked_vec
+    }
+}
+
+impl<T> IntoIterator for ChunkedVec<T> {
+    type Item = T;
+    type IntoIter = std::iter::Flatten<vec_deque::IntoIter<VecDeque<T>>>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.chunks.into_iter().flatten()
     }
 }
 
-impl From<VecDeque<Data>> for ChunkedVec {
-    fn from(value: VecDeque<Data>) -> Self {
+impl<T> From<VecDeque<T>> for ChunkedVec<T> {
+    fn from(value: VecDeque<T>) -> Self {
         let mut chunked_vec = Self::new();
-        for item in value.into_iter() {
-            chunked_vec.push_back(item);
-        }
+        chunked_vec.append(value);
         chunked_vec
     }
 }
 
-impl<'a> Iterator for DrainFront<'a> {
-    type Item = Data;
+impl<T> From<Vec<T>> for ChunkedVec<T> {
+    fn from(value: Vec<T>) -> Self {
+        Self::from(VecDeque::from(value))
+    }
+}
+
+impl<'a, T> Iterator for DrainFront<'a, T> {
+    type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining_to_drain == 0 {
@@ -551,10 +659,10 @@ impl<'a> Iterator for DrainFront<'a> {
     }
 }
 
-impl ExactSizeIterator for DrainFront<'_> {}
-impl FusedIterator for DrainFront<'_> {}
+impl<T> ExactSizeIterator for DrainFront<'_, T> {}
+impl<T> FusedIterator for DrainFront<'_, T> {}
 
-impl<'a> Drop for DrainFront<'a> {
+impl<'a, T> Drop for DrainFront<'a, T> {
     fn drop(&mut self) {
         // Elements in `current_iter` are already detached and subtracted from `length`;
         // dropping the `current_iter` field automatically drops them.
@@ -586,8 +694,8 @@ impl<'a> Drop for DrainFront<'a> {
     }
 }
 
-impl<'a> Iterator for Range<'a> {
-    type Item = &'a Data;
+impl<'a, T> Iterator for Range<'a, T> {
+    type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
@@ -595,31 +703,31 @@ impl<'a> Iterator for Range<'a> {
         }
 
         loop {
-            // Try to yield from slice_a.
-            if let Some((first, rest)) = self.slice_a.split_first() {
-                self.slice_a = rest;
+            // Try to yield from front_slice_a.
+            if let Some((first, rest)) = self.front_slice_a.split_first() {
+                self.front_slice_a = rest;
                 self.remaining -= 1;
                 return Some(first);
             }
 
-            // Try to yeild from slice_b.
-            if let Some((first, rest)) = self.slice_b.split_first() {
-                self.slice_b = rest;
+            // Try to yield from front_slice_b.
+            if let Some((first, rest)) = self.front_slice_b.split_first() {
+                self.front_slice_b = rest;
                 self.remaining -= 1;
                 return Some(first);
             }
 
             // Current chunk exhausted; advance to next chunk.
-            self.current_chunk_idx += 1;
-            if self.current_chunk_idx >= self.chunked_vec.chunks.len() {
+            self.front_chunk_idx += 1;
+            if self.front_chunk_idx >= self.chunked_vec.chunks.len() {
                 return None;
             }
 
             // Get slices from next chunk.
-            let next_chunk = &self.chunked_vec.chunks[self.current_chunk_idx];
+            let next_chunk = &self.chunked_vec.chunks[self.front_chunk_idx];
             let (s1, s2) = next_chunk.as_slices();
-            self.slice_a = s1;
-            self.slice_b = s2;
+            self.front_slice_a = s1;
+            self.front_slice_b = s2;
         }
     }
 
@@ -628,18 +736,200 @@ impl<'a> Iterator for Range<'a> {
     }
 }
 
-impl<'a> ExactSizeIterator for Range<'a> {}
+impl<'a, T> DoubleEndedIterator for Range<'a, T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
 
-/// Slice VecDeque into two contiguous ring-buffer slices sliced from offset(Inclusive).
-fn slice_vecdeque(deque: &VecDeque<Data>, offset: usize) -> (&[Data], &[Data]) {
+        loop {
+            if let Some((last, rest)) = self.back_slice_b.split_last() {
+                self.back_slice_b = rest;
+                self.remaining -= 1;
+                return Some(last);
+            }
+
+            if let Some((last, rest)) = self.back_slice_a.split_last() {
+                self.back_slice_a = rest;
+                self.remaining -= 1;
+                return Some(last);
+            }
+
+            if self.back_chunk_idx == 0 {
+                return None;
+            }
+            self.back_chunk_idx -= 1;
+
+            let prev_chunk = &self.chunked_vec.chunks[self.back_chunk_idx];
+            let (s1, s2) = prev_chunk.as_slices();
+            self.back_slice_a = s1;
+            self.back_slice_b = s2;
+        }
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Range<'a, T> {}
+impl<'a, T> FusedIterator for Range<'a, T> {}
+
+/// Slice VecDeque into two contiguous ring-buffer slices starting at `offset` (inclusive).
+fn slice_vecdeque_from<T>(deque: &VecDeque<T>, offset: usize) -> (&[T], &[T]) {
     let (s1, s2) = deque.as_slices();
-    // Offset within range of the first contiguous ring-buffer slice.
     if offset < s1.len() {
         (&s1[offset..], s2)
-    }
-    // Offset within second slice.
-    else {
+    } else {
         let second_offset = offset - s1.len();
         (&[], &s2[second_offset..])
+    }
+}
+
+/// Slice VecDeque into two contiguous ring-buffer slices ending at `end` (exclusive).
+fn slice_vecdeque_to<T>(deque: &VecDeque<T>, end: usize) -> (&[T], &[T]) {
+    let (s1, s2) = deque.as_slices();
+    if end <= s1.len() {
+        (&s1[..end], &[])
+    } else {
+        (s1, &s2[..end - s1.len()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_from_collect_extend_and_eq() {
+        let a: ChunkedVec<i32> = (0..15).collect();
+        let mut b = ChunkedVec::with_chunk_capacity(4);
+        b.extend(0..10);
+        b.extend(10..15);
+        assert_eq!(a, b);
+        assert_eq!(ChunkedVec::<i32>::default().len(), 0);
+        assert_eq!(ChunkedVec::from((0..15).collect::<Vec<_>>()), a);
+        assert_eq!(ChunkedVec::from((0..15).collect::<VecDeque<_>>()), a);
+    }
+
+    #[test]
+    fn get_get_mut_front_back_and_clear() {
+        let mut vec = ChunkedVec::with_chunk_capacity(3);
+        assert_eq!(vec.front(), None);
+        assert_eq!(vec.back(), None);
+        assert_eq!(vec.get(0), None);
+
+        vec.extend(0..8);
+        assert_eq!(vec.chunk_capacity(), 3);
+        assert_eq!(vec.front(), Some(&0));
+        assert_eq!(vec.back(), Some(&7));
+        for i in 0..8 {
+            assert_eq!(vec.get(i), Some(&i));
+        }
+        assert_eq!(vec.get(8), None);
+
+        *vec.front_mut().unwrap() = 100;
+        *vec.back_mut().unwrap() = 200;
+        *vec.get_mut(3).unwrap() = 300;
+        vec[4] = 400;
+        assert_eq!(vec[0], 100);
+        assert_eq!(vec[3], 300);
+        assert_eq!(vec[4], 400);
+        assert_eq!(vec[7], 200);
+
+        vec.clear();
+        assert!(vec.is_empty());
+        assert_eq!(vec.front(), None);
+        assert_eq!(vec.back(), None);
+    }
+
+    #[test]
+    fn insert_and_remove_across_chunks() {
+        let mut vec = ChunkedVec::with_chunk_capacity(4);
+        vec.extend(0..12);
+
+        assert_eq!(vec.insert(13, 99), Err(IndexOutOfRange));
+        assert_eq!(vec.insert(12, 12), Ok(()));
+        assert_eq!(vec.insert(0, -1), Ok(()));
+        assert_eq!(vec.insert(5, 500), Ok(()));
+        assert_eq!(vec.insert(8, 800), Ok(()));
+
+        let mut expected: Vec<i32> = (0..12).collect();
+        expected.push(12);
+        expected.insert(0, -1);
+        expected.insert(5, 500);
+        expected.insert(8, 800);
+        assert_eq!(vec.iter().copied().collect::<Vec<_>>(), expected);
+
+        assert_eq!(vec.remove(100), None);
+        for idx in [8, 5, 0, vec.len() - 4] {
+            let v = vec.remove(idx);
+            let e = expected.remove(idx);
+            assert_eq!(v, Some(e));
+        }
+        assert_eq!(vec.iter().copied().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn append_fast_paths_and_bulk_split() {
+        let mut vec = ChunkedVec::with_chunk_capacity(4);
+        vec.extend(0..2);
+
+        // Fits in existing back chunk.
+        vec.append(VecDeque::from([2, 3]));
+        // Oversized capacity triggers chunked copy instead of pinning large allocation.
+        let mut oversized = VecDeque::with_capacity(64);
+        oversized.extend([4, 5]);
+        vec.append(oversized);
+        // Multi-chunk append.
+        vec.append((6..17).collect());
+
+        assert_eq!(vec.len(), 17);
+        assert_eq!(
+            vec.iter().copied().collect::<Vec<_>>(),
+            (0..17).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn drain_front_drop_and_leak_safety() {
+        let mut vec: ChunkedVec<usize> = ChunkedVec::with_chunk_capacity(4);
+        vec.extend(0..15);
+
+        // Partial consume + drop removes remaining items.
+        {
+            let mut drain = vec.drain_front(9);
+            assert_eq!(drain.len(), 9);
+            assert_eq!(drain.next(), Some(0));
+            assert_eq!(drain.next(), Some(1));
+            assert_eq!(drain.len(), 7);
+        }
+        assert_eq!(vec.len(), 6);
+        assert_eq!(
+            vec.iter().copied().collect::<Vec<_>>(),
+            vec![9, 10, 11, 12, 13, 14]
+        );
+
+        // Leaking DrainFront mid-chunk preserves `len()` invariant.
+        let mut drain = vec.drain_front(5);
+        assert_eq!(drain.next(), Some(9));
+        std::mem::forget(drain);
+        assert_eq!(vec.len(), vec.iter().count());
+    }
+
+    #[test]
+    fn range_forward_backward_and_bounds() {
+        let mut vec = ChunkedVec::with_chunk_capacity(4);
+        vec.extend(0..12);
+
+        let mut r = vec.range(2..10);
+        assert_eq!(r.len(), 8);
+        assert_eq!(r.next(), Some(&2));
+        assert_eq!(r.next_back(), Some(&9));
+        assert_eq!(r.next(), Some(&3));
+        assert_eq!(r.next_back(), Some(&8));
+        assert_eq!(r.len(), 4);
+        assert_eq!(r.copied().collect::<Vec<_>>(), vec![4, 5, 6, 7]);
+
+        assert_eq!(vec.range(5..=7).copied().collect::<Vec<_>>(), vec![5, 6, 7]);
+        assert_eq!(vec.range(usize::MAX..).len(), 0);
+        assert_eq!(vec.range(..=usize::MAX).len(), 12);
+        assert_eq!(vec.range(8..3).len(), 0);
     }
 }
