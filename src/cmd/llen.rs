@@ -37,10 +37,8 @@ impl LLen {
     /// `list_key` is not a list.
     /// Returns `0` if no list with `list_key` is found.
     pub(crate) async fn execute(&self, db: &Db, conn: &mut Connection) -> Result<(), WalrusError> {
-        let maybe_list = db.get(&self.list_key);
-
-        if let Some(list) = maybe_list {
-            match list {
+        if let Some(entry) = db.get_ref(&self.list_key) {
+            match &entry.data {
                 Data::Array(list) => {
                     let response = Data::Integer(list.len() as i64);
                     conn.write_data(&response);

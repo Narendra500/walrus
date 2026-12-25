@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use crate::{
     Connection,
-    db::{Data, Db, double_to_bytes, int_to_bytes},
+    db::{Data, Db},
     errors::WalrusError,
     frame::Frame,
     parse::Parse,
@@ -34,18 +34,19 @@ impl Get {
     /// Execute the `Get` command to fetch the value for the key from the shared db.
     /// The value is written to `conn`.
     pub(crate) async fn execute(self, db: &Db, conn: &mut Connection) -> Result<(), WalrusError> {
-        let maybe_data = db.get(&self.key);
+        let maybe_data = db.get_ref(&self.key);
 
         match maybe_data {
-            Some(data) => match data {
+            Some(entry) => match &entry.data {
                 Data::Array(_) => {
                     conn.write_error_frame(WalrusError::WrongType.get_msg());
                     return Err(WalrusError::WrongType);
                 }
-                Data::Bytes(bytes) => conn.write_data(&Data::Bytes(bytes)),
-                Data::Integer(integer) => conn.write_data(&Data::Bytes(int_to_bytes(integer))),
-                Data::Double(double) => conn.write_data(&Data::Bytes(double_to_bytes(double))),
-                Data::String(string) => conn.write_data(&Data::String(string)),
+                Data::InlineBytes(bytes) => conn.write_bulk_bytes(bytes),
+                Data::Bytes(bytes) => conn.write_bulk_bytes(bytes),
+                Data::Integer(integer) => conn.write_bulk_int(*integer),
+                Data::Double(double) => conn.write_bulk_double(*double),
+                Data::InlineString(_) | Data::String(_) => conn.write_data(&entry.data),
             },
             None => conn.write_null_frame(),
         };

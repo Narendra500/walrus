@@ -35,6 +35,103 @@ pub enum Frame {
     Array(Vec<Frame>),
 }
 
+/// Zero-copy RESP frame view borrowing directly from a connection's read buffer.
+#[derive(Debug, PartialEq)]
+pub enum FrameRef<'a> {
+    Simple(&'a [u8]),
+    Error(&'a [u8]),
+    Integer(i64),
+    Double(f64),
+    Bulk(&'a [u8]),
+    Null,
+    Array(Vec<FrameRef<'a>>),
+}
+
+impl<'a> FrameRef<'a> {
+    /// Parse a borrowed frame directly from a `Cursor` over a pre-checked byte slice.
+    pub fn parse(src: &mut Cursor<&'a [u8]>) -> Result<FrameRef<'a>, Error> {
+        match get_u8(src)? {
+            b'+' => Ok(FrameRef::Simple(get_line(src)?)),
+            b'-' => Ok(FrameRef::Error(get_line(src)?)),
+            b':' => Ok(FrameRef::Integer(get_decimal(src)?)),
+            b',' => Ok(FrameRef::Double(get_double(src)?)),
+            b'$' => {
+                if b'-' == peek_u8(src)? {
+                    let line = get_line(src)?;
+                    if line != b"-1" {
+                        return Err("protocol error; invalid frame format".into());
+                    }
+                    Ok(FrameRef::Null)
+                } else {
+                    let len: usize = get_decimal(src)?.try_into()?;
+                    let len_inclusive_crlf = len + 2;
+                    if src.remaining() < len_inclusive_crlf {
+                        return Err(Error::Incomplete);
+                    }
+                    let start = src.position() as usize;
+                    let data = &src.get_ref()[start..start + len];
+                    src.advance(len_inclusive_crlf);
+                    Ok(FrameRef::Bulk(data))
+                }
+            }
+            b'*' => {
+                if b'-' == peek_u8(src)? {
+                    let line = get_line(src)?;
+                    if line != b"-1" {
+                        return Err("protocol error; invalid frame format".into());
+                    }
+                    Ok(FrameRef::Null)
+                } else {
+                    let len: usize = get_decimal(src)?.try_into()?;
+                    let mut out_vec = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        out_vec.push(FrameRef::parse(src)?);
+                    }
+                    Ok(FrameRef::Array(out_vec))
+                }
+            }
+            b => Err(format!("protocol error; invalid frame format. Unexpected byte: {b}").into()),
+        }
+    }
+
+    /// Borrow the bytes if this frame is `Simple` or `Bulk`.
+    pub(crate) fn as_bytes(&self) -> Option<&'a [u8]> {
+        match self {
+            FrameRef::Simple(b) | FrameRef::Bulk(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Extract an `i64` from `Integer`, `Simple`, or `Bulk` frames.
+    pub(crate) fn as_i64(&self) -> Option<i64> {
+        match self {
+            FrameRef::Integer(i) => Some(*i),
+            FrameRef::Simple(b) | FrameRef::Bulk(b) => parse::extract_i64(b),
+            _ => None,
+        }
+    }
+
+    /// Convert a single borrowed frame into `Data`, allocating `ThinBytes` only for non-numeric
+    /// byte/string payloads.
+    pub(crate) fn into_data(self) -> Result<Data, String> {
+        match self {
+            FrameRef::Simple(s) => Ok(Data::from_string(s)),
+            FrameRef::Bulk(b) => Ok(optimize_storage(b)),
+            FrameRef::Integer(val) => Ok(Data::Integer(val)),
+            FrameRef::Double(val) => Ok(Data::Double(val)),
+            FrameRef::Array(arr) => {
+                let mut data_vec = ChunkedVec::new();
+                for frame in arr {
+                    data_vec.push_back(frame.into_data()?);
+                }
+                Ok(Data::Array(Box::new(data_vec)))
+            }
+            FrameRef::Error(err) => Err(String::from_utf8_lossy(err).into_owned()),
+            FrameRef::Null => Err("Null not allowed for DB value.".into()),
+        }
+    }
+}
+
 /// Error::Incomplete; Not enough data is available to parse a message
 /// Error::Other; Invalid message encoding
 #[derive(Debug)]
@@ -73,8 +170,10 @@ impl Frame {
     pub(crate) fn push_data(&mut self, data_vec: VecDeque<Data>) {
         for data in data_vec {
             match data {
-                Data::String(data) => self.push_string(data),
-                Data::Bytes(data) => self.push_bulk(data),
+                Data::InlineString(data) => self.push_string(Bytes::copy_from_slice(&data)),
+                Data::String(data) => self.push_string(data.into()),
+                Data::InlineBytes(data) => self.push_bulk(Bytes::copy_from_slice(&data)),
+                Data::Bytes(data) => self.push_bulk(data.into()),
                 Data::Integer(data) => self.push_int(data),
                 Data::Double(data) => self.push_double(data),
                 // Nested arrays are not supported.
@@ -401,14 +500,16 @@ impl From<Data> for Frame {
     fn from(src: Data) -> Frame {
         match src {
             Data::Integer(val) => Frame::Integer(val),
-            Data::Bytes(val) => Frame::Bulk(val),
-            Data::String(val) => Frame::Simple(val),
+            Data::InlineBytes(val) => Frame::Bulk(Bytes::copy_from_slice(&val)),
+            Data::Bytes(val) => Frame::Bulk(val.into()),
+            Data::InlineString(val) => Frame::Simple(Bytes::copy_from_slice(&val)),
+            Data::String(val) => Frame::Simple(val.into()),
             Data::Double(val) => Frame::Double(val),
             // NOTE: This will recursively convert nested arrays.
             Data::Array(arr) => {
                 let mut frame = Frame::array();
-                for item in arr.iter() {
-                    frame.push(Frame::from(item.clone()));
+                for item in arr.into_iter() {
+                    frame.push(Frame::from(item));
                 }
                 frame
             }
@@ -426,8 +527,8 @@ impl TryFrom<Frame> for Data {
     type Error = String;
     fn try_from(src: Frame) -> Result<Self, Self::Error> {
         match src {
-            Frame::Simple(string) => Ok(Data::String(string)),
-            Frame::Bulk(bytes) => Ok(optimize_storage(bytes)),
+            Frame::Simple(string) => Ok(Data::from_string(&string)),
+            Frame::Bulk(bytes) => Ok(optimize_storage(&bytes)),
             Frame::Integer(val) => Ok(Data::Integer(val)),
             Frame::Double(val) => Ok(Data::Double(val)),
             // NOTE: This will recursively convert nested arrays.
@@ -436,7 +537,7 @@ impl TryFrom<Frame> for Data {
                 for frame in arr.into_iter() {
                     data_vec.push_back(Data::try_from(frame)?);
                 }
-                Ok(Data::Array(data_vec))
+                Ok(Data::Array(Box::new(data_vec)))
             }
             Frame::Error(err) => Err(err.into()),
             Frame::Null => Err("Null not allowed for DB value.".into()),

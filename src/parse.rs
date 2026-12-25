@@ -81,7 +81,7 @@ impl Parse {
                     // If this is the last element of the blpop command then it must be the timeout.
                     if self.peek().is_err() {
                         // parse int or float from bytes.
-                        let timeout = optimize_storage(Bytes::from(data));
+                        let timeout = optimize_storage(&data);
                         match timeout {
                             Data::Double(t) => return Ok((result, t)),
                             Data::Integer(t) => return Ok((result, t as f64)),
@@ -122,7 +122,7 @@ impl Parse {
                     // If this is the last element of the blpop command then it must be the timeout.
                     if self.peek().is_err() {
                         // parse int or float from bytes.
-                        let timeout = optimize_storage(bytes);
+                        let timeout = optimize_storage(&bytes);
                         match timeout {
                             Data::Double(t) => return Ok((result, t)),
                             Data::Integer(t) => return Ok((result, t as f64)),

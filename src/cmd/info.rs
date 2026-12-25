@@ -1,6 +1,5 @@
 use crate::{
     connection::Connection,
-    db::Data,
     errors::WalrusError,
     frame::Frame,
     parse::{Parse, ParseError},
@@ -52,7 +51,7 @@ impl Info {
             String::new()
         };
 
-        conn.write_data(&Data::Bytes(Bytes::from(response_str)));
+        conn.write_bulk_bytes(response_str.as_bytes());
         Ok(())
     }
 

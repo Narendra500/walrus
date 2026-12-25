@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use crate::{
     Connection,
-    db::{self, Data, Db},
+    db::{self, Db},
     errors::WalrusError,
     frame::Frame,
     parse::{Parse, ParseError},
@@ -65,12 +65,11 @@ impl Set {
     /// "OK" response is written to `conn`.
     pub(crate) async fn execute(self, db: &Db, conn: &mut Connection) -> Result<(), WalrusError> {
         // optimize storage of data before inserting into db.
-        let value = db::optimize_storage(self.value);
+        let value = db::optimize_storage(&self.value);
 
         db.set(&self.key, value, self.expire);
 
-        let response = Data::Bytes(Bytes::from("OK"));
-        conn.write_data(&response);
+        conn.write_bulk_bytes(b"OK");
 
         Ok(())
     }

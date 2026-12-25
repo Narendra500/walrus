@@ -9,6 +9,8 @@ pub(crate) mod parse;
 
 pub mod chunked_vector;
 
+pub mod thin_bytes;
+
 pub mod server;
 
 pub mod client;

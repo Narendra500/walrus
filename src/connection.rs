@@ -1,12 +1,147 @@
 use std::io::{self, Cursor};
 
-use bytes::{BufMut, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::db::Data;
 use crate::errors::WalrusError;
 use crate::frame::Frame;
+
+/// Lightweight wrapper over a connection's write buffer so responses can be written
+/// while simultaneously borrowing the connection's read buffer.
+pub(crate) struct ResponseWriter<'a>(pub(crate) &'a mut BytesMut);
+
+impl ResponseWriter<'_> {
+    pub(crate) fn write_array_header(&mut self, len: usize) {
+        self.0.put_u8(b'*');
+        self.write_decimal(len as i64);
+    }
+
+    /// Write all items of an Iterator with borrowed `Data` items to the write_buffer.
+    pub(crate) fn write_data_array<'a>(&mut self, items: impl Iterator<Item = &'a Data>, len: usize) {
+        self.write_array_header(len);
+        for data in items {
+            self.write_data(data);
+        }
+    }
+
+    /// Write all items of an Iterator with owned `Data` items to the write_buffer.
+    pub(crate) fn write_data_array_owned(&mut self, items: impl Iterator<Item = Data>, len: usize) {
+        self.write_array_header(len);
+        for data in items {
+            self.write_data(&data);
+        }
+    }
+
+    /// Write a bulk string directly from a borrowed byte slice with zero allocation.
+    pub(crate) fn write_bulk_bytes(&mut self, val: &[u8]) {
+        self.0.put_u8(b'$');
+        self.write_decimal(val.len() as i64);
+        self.0.put_slice(val);
+        self.0.put_slice(b"\r\n");
+    }
+
+    /// Write an `i64` formatted as a RESP bulk string with zero heap allocation.
+    pub(crate) fn write_bulk_int(&mut self, val: i64) {
+        let mut buf = itoa::Buffer::new();
+        let printed = buf.format(val);
+        self.write_bulk_bytes(printed.as_bytes());
+    }
+
+    /// Write an `f64` formatted as a RESP bulk string with zero heap allocation.
+    pub(crate) fn write_bulk_double(&mut self, val: f64) {
+        if val.is_infinite() {
+            if val.is_sign_positive() {
+                self.write_bulk_bytes(b"inf");
+            } else {
+                self.write_bulk_bytes(b"-inf");
+            }
+            return;
+        } else if val.is_nan() {
+            self.write_bulk_bytes(b"nan");
+            return;
+        }
+
+        let mut buffer = ryu::Buffer::new();
+        let printed: &str = buffer.format(val);
+        self.write_bulk_bytes(printed.as_bytes());
+    }
+
+    /// Write a `Data` item to the write_buffer.
+    /// # Panics
+    /// This functions panics if Data::Array(_) item is passed as data.
+    pub(crate) fn write_data(&mut self, data: &Data) {
+        match data {
+            Data::InlineBytes(val) => {
+                self.write_bulk_bytes(val);
+            }
+            Data::Bytes(val) => {
+                self.write_bulk_bytes(val);
+            }
+            Data::InlineString(val) => {
+                self.0.put_u8(b'+');
+                self.0.put_slice(val);
+                self.0.put_slice(b"\r\n");
+            }
+            Data::String(val) => {
+                self.0.put_u8(b'+');
+                self.0.put_slice(val);
+                self.0.put_slice(b"\r\n");
+            }
+            Data::Integer(val) => {
+                self.0.put_u8(b':');
+                self.write_decimal(*val);
+            }
+            Data::Double(val) => self.write_double(*val),
+            Data::Array(_) => {
+                unreachable!("nested arrays are not supported!");
+            }
+        }
+    }
+
+    pub(crate) fn write_error_frame(&mut self, error: &str) {
+        self.0.put_u8(b'-');
+        self.0.put_slice(error.as_bytes());
+        self.0.put_slice(b"\r\n");
+    }
+
+    pub(crate) fn write_null_frame(&mut self) {
+        self.0.put_slice(b"$-1\r\n");
+    }
+
+    /// Write a double value to the stream.
+    pub(crate) fn write_double(&mut self, val: f64) {
+        if val.is_infinite() {
+            if val.is_sign_positive() {
+                self.0.put_slice(b",inf\r\n");
+            } else {
+                self.0.put_slice(b"-inf\r\n");
+            }
+            return;
+        } else if val.is_nan() {
+            self.0.put_slice(b",nan\r\n");
+            return;
+        }
+
+        self.0.put_u8(b',');
+
+        let mut buffer = ryu::Buffer::new();
+        let printed: &str = buffer.format(val);
+
+        self.0.put_slice(printed.as_bytes());
+        self.0.put_slice(b"\r\n");
+    }
+
+    /// Writes a decimal frame to the stream.
+    pub(crate) fn write_decimal(&mut self, val: i64) {
+        let mut buf = itoa::Buffer::new();
+        let printed = buf.format(val);
+
+        self.0.put_slice(printed.as_bytes());
+        self.0.put_slice(b"\r\n");
+    }
+}
 
 /// Send and receive `Frame` values from a remote peer.
 ///
@@ -127,6 +262,39 @@ impl Connection {
         }
     }
 
+    /// Loops until a complete frame is buffered and returns its byte length without splitting
+    /// the read buffer. Returns `Ok(None)` on clean EOF.
+    pub(crate) async fn read_frame_len(&mut self) -> Result<Option<usize>, WalrusError> {
+        loop {
+            let mut buf = Cursor::new(&self.buffer[..]);
+            match Frame::check(&mut buf) {
+                Ok(len) => return Ok(Some(len)),
+                Err(crate::frame::Error::Incomplete) => {}
+                Err(e) => return Err(e.into()),
+            }
+
+            self.flush().await?;
+
+            if 0 == self.stream.read_buf(&mut self.buffer).await? {
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                } else {
+                    return Err(WalrusError::ConnectionClosed);
+                }
+            }
+        }
+    }
+
+    /// Borrows the first `len` bytes of the read buffer alongside a writer for the write buffer.
+    pub(crate) fn split_frame_and_writer(&mut self, len: usize) -> (&[u8], ResponseWriter<'_>) {
+        (&self.buffer[..len], ResponseWriter(&mut self.write_buffer))
+    }
+
+    /// Consumes `len` bytes from the front of the read buffer.
+    pub(crate) fn advance_buffer(&mut self, len: usize) {
+        self.buffer.advance(len);
+    }
+
     /// Write a single `Frame` to the stream.
     ///
     /// Nested array's not supported as of yet.
@@ -185,96 +353,51 @@ impl Connection {
 
     /// Write all items of an Iterator with borrowed `Data` items to the write_buffer.
     pub fn write_data_array<'a>(&mut self, items: impl Iterator<Item = &'a Data>, len: usize) {
-        self.write_buffer.put_u8(b'*');
-        self.write_decimal(len as i64);
-        for data in items {
-            self.write_data(data);
-        }
+        ResponseWriter(&mut self.write_buffer).write_data_array(items, len);
     }
 
     /// Write all items of an Iterator with owned `Data` items to the write_buffer.
     pub fn write_data_array_owned(&mut self, items: impl Iterator<Item = Data>, len: usize) {
-        self.write_buffer.put_u8(b'*');
-        self.write_decimal(len as i64);
-        for data in items {
-            self.write_data(&data);
-        }
+        ResponseWriter(&mut self.write_buffer).write_data_array_owned(items, len);
+    }
+
+    /// Write a bulk string directly from a borrowed byte slice with zero allocation.
+    pub fn write_bulk_bytes(&mut self, val: &[u8]) {
+        ResponseWriter(&mut self.write_buffer).write_bulk_bytes(val);
+    }
+
+    /// Write an `i64` formatted as a RESP bulk string with zero heap allocation.
+    pub fn write_bulk_int(&mut self, val: i64) {
+        ResponseWriter(&mut self.write_buffer).write_bulk_int(val);
+    }
+
+    /// Write an `f64` formatted as a RESP bulk string with zero heap allocation.
+    pub fn write_bulk_double(&mut self, val: f64) {
+        ResponseWriter(&mut self.write_buffer).write_bulk_double(val);
     }
 
     /// Write a `Data` item to the write_buffer.
     /// # Panics
     /// This functions panics if Data::Array(_) item is passed as data.
     pub fn write_data(&mut self, data: &Data) {
-        match data {
-            Data::Bytes(val) => {
-                self.write_buffer.put_u8(b'$');
-                self.write_decimal(val.len() as i64);
-                self.write_buffer.put_slice(val);
-                self.write_buffer.put_slice(b"\r\n");
-            }
-            Data::String(val) => {
-                self.write_buffer.put_u8(b'+');
-                self.write_buffer.put_slice(val);
-                self.write_buffer.put_slice(b"\r\n");
-            }
-            Data::Integer(val) => {
-                self.write_buffer.put_u8(b':');
-                self.write_decimal(*val);
-            }
-            Data::Double(val) => self.write_double(*val),
-            Data::Array(_) => {
-                unreachable!("nested arrays are not supported!");
-            }
-        }
+        ResponseWriter(&mut self.write_buffer).write_data(data);
     }
 
     pub fn write_error_frame(&mut self, error: &str) {
-        self.write_buffer.put_u8(b'-');
-        self.write_buffer.put_slice(error.as_bytes());
-        self.write_buffer.put_slice(b"\r\n");
+        ResponseWriter(&mut self.write_buffer).write_error_frame(error);
     }
 
     pub fn write_null_frame(&mut self) {
-        self.write_buffer.put_slice(b"$-1\r\n");
+        ResponseWriter(&mut self.write_buffer).write_null_frame();
     }
 
     /// Write a double value to the stream.
     pub fn write_double(&mut self, val: f64) {
-        use ryu;
-        // RESP3 Special cases: +inf, -inf, nan
-        if val.is_infinite() {
-            if val.is_sign_positive() {
-                self.write_buffer.put_slice(b",inf\r\n");
-            } else {
-                self.write_buffer.put_slice(b"-inf\r\n");
-            }
-            return;
-        } else if val.is_nan() {
-            self.write_buffer.put_slice(b",nan\r\n");
-            return;
-        }
-
-        // Identifier for double.
-        self.write_buffer.put_u8(b',');
-
-        // Use ryu crate for better performance than format!() or to_string() method.
-        // Uses a stack allocated buffer to avoid heap allocations.
-        let mut buffer = ryu::Buffer::new();
-        let printed: &str = buffer.format(val);
-
-        self.write_buffer.put_slice(printed.as_bytes());
-        self.write_buffer.put_slice(b"\r\n");
+        ResponseWriter(&mut self.write_buffer).write_double(val);
     }
 
     /// Writes a decimal frame to the stream.
     pub fn write_decimal(&mut self, val: i64) {
-        use itoa;
-        // using itoa crate for better performance than std::fmt
-        let mut buf = itoa::Buffer::new();
-        // returns a reference to string representation of the number in the buffer.
-        let printed = buf.format(val);
-
-        self.write_buffer.put_slice(printed.as_bytes());
-        self.write_buffer.put_slice(b"\r\n");
+        ResponseWriter(&mut self.write_buffer).write_decimal(val);
     }
 }

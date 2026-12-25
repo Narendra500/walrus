@@ -39,21 +39,20 @@ impl Type {
     /// Although Integer and Double are stored as i64 and f64 internally, the type
     /// presented to the client is string.
     pub(crate) async fn execute(&self, db: &Db, conn: &mut Connection) -> Result<(), WalrusError> {
-        let string = Data::Bytes(Bytes::from("string"));
-        let none = Data::Bytes(Bytes::from("none"));
-        let list = Data::Bytes(Bytes::from("list"));
-
-        let maybe_data = db.get(&self.key);
-        if let Some(data) = maybe_data {
-            match data {
-                Data::Bytes(_) => conn.write_data(&string),
-                Data::Integer(_) => conn.write_data(&string),
-                Data::Double(_) => conn.write_data(&string),
-                Data::String(_) => conn.write_data(&string),
-                Data::Array(_) => conn.write_data(&list),
+        if let Some(entry) = db.get_ref(&self.key) {
+            match entry.data {
+                Data::InlineBytes(_)
+                | Data::Bytes(_)
+                | Data::Integer(_)
+                | Data::Double(_)
+                | Data::InlineString(_)
+                | Data::String(_) => {
+                    conn.write_bulk_bytes(b"string");
+                }
+                Data::Array(_) => conn.write_bulk_bytes(b"list"),
             }
         } else {
-            conn.write_data(&none);
+            conn.write_bulk_bytes(b"none");
         }
 
         Ok(())

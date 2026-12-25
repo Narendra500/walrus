@@ -1,6 +1,5 @@
 use crate::{
     connection::Connection,
-    db::Data,
     errors::WalrusError,
     frame::Frame,
     parse::{Parse, ParseError},
@@ -39,13 +38,10 @@ impl Ping {
 
     /// Send back `Ping` message to the client.
     pub(crate) async fn execute(self, conn: &mut Connection) -> Result<(), WalrusError> {
-        let response = match self.msg {
-            None => Data::Bytes(Bytes::from("PONG")),
-            Some(msg) => Data::Bytes(msg),
-        };
-
-        // Send message to client.
-        conn.write_data(&response);
+        match &self.msg {
+            None => conn.write_bulk_bytes(b"PONG"),
+            Some(msg) => conn.write_bulk_bytes(msg),
+        }
 
         Ok(())
     }

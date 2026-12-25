@@ -1,5 +1,4 @@
 use ahash;
-use bytes::Bytes;
 use dashmap::{
     DashMap,
     mapref::one::{Ref, RefMut},
@@ -7,6 +6,10 @@ use dashmap::{
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::{
     collections::BTreeSet,
+    fmt,
+    hash::{Hash, Hasher},
+    mem::size_of,
+    ops::Deref,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -17,16 +20,112 @@ use tokio::{
     time::{self, Duration, Instant},
 };
 
-use crate::{chunked_vector::ChunkedVec, errors::WalrusError, frame::Frame, parse};
+use crate::{
+    chunked_vector::ChunkedVec, errors::WalrusError, frame::Frame, parse, thin_bytes::ThinBytes,
+};
+
+/// Maximum payload length stored inline inside `Data` without heap allocation.
+pub const INLINE_CAP: usize = 14;
+
+/// Fixed-capacity inline byte buffer (15 bytes, align 1) for Small String Optimization inside
+/// the 16-byte `Data` enum.
+#[derive(Clone, Copy)]
+pub struct InlineBytes {
+    len: u8,
+    buf: [u8; INLINE_CAP],
+}
+
+impl InlineBytes {
+    /// Creates an `InlineBytes` containing a copy of `slice`.
+    ///
+    /// # Panics
+    /// Panics if `slice.len() > INLINE_CAP`.
+    #[inline]
+    pub fn new(slice: &[u8]) -> Self {
+        assert!(slice.len() <= INLINE_CAP, "slice exceeds INLINE_CAP");
+        let mut buf = [0u8; INLINE_CAP];
+        buf[..slice.len()].copy_from_slice(slice);
+        Self {
+            len: slice.len() as u8,
+            buf,
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+}
+
+impl Deref for InlineBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for InlineBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for InlineBytes {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for InlineBytes {}
+
+impl Hash for InlineBytes {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl fmt::Debug for InlineBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&bytes::Bytes::copy_from_slice(self.as_slice()), f)
+    }
+}
 
 /// Data stored in an entry.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Data {
-    Bytes(Bytes),
-    Array(ChunkedVec<Data>),
-    String(Bytes),
+    InlineBytes(InlineBytes),
+    InlineString(InlineBytes),
+    Bytes(ThinBytes),
+    Array(Box<ChunkedVec<Data>>),
+    String(ThinBytes),
     Integer(i64),
     Double(f64),
+}
+
+const _: () = assert!(size_of::<Data>() == 16);
+
+impl PartialEq for Data {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Data::InlineBytes(a), Data::InlineBytes(b)) => a == b,
+            (Data::InlineBytes(a), Data::Bytes(b)) => a.as_slice() == b.as_slice(),
+            (Data::Bytes(a), Data::InlineBytes(b)) => a.as_slice() == b.as_slice(),
+            (Data::Bytes(a), Data::Bytes(b)) => a == b,
+            (Data::InlineString(a), Data::InlineString(b)) => a == b,
+            (Data::InlineString(a), Data::String(b)) => a.as_slice() == b.as_slice(),
+            (Data::String(a), Data::InlineString(b)) => a.as_slice() == b.as_slice(),
+            (Data::String(a), Data::String(b)) => a == b,
+            (Data::Integer(a), Data::Integer(b)) => a == b,
+            (Data::Double(a), Data::Double(b)) => a == b,
+            (Data::Array(a), Data::Array(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// Single entry in key-value store.
@@ -38,7 +137,7 @@ pub(crate) struct Entry {
 /// State of the Db.
 struct State {
     /// Dashmap using ahash hashing algorithm providing better performance compared to SipHash.
-    entries: DashMap<Bytes, Entry, ahash::RandomState>,
+    entries: DashMap<ThinBytes, Entry, ahash::RandomState>,
 
     /// Tracks key's Time To Live.
     /// Binary Tree Set is used to the value expiring next.
@@ -46,14 +145,14 @@ struct State {
     /// A unique key is used to break these ties.
     /// std::sync::Mutex is used here as its cheaper to just wait for BTreeSet operation than wait
     /// for context switiching if using tokio::sync::Mutex
-    expirations: Mutex<BTreeSet<(Instant, Bytes)>>,
+    expirations: Mutex<BTreeSet<(Instant, ThinBytes)>>,
 
     /// Indicates if Db instance is shutting down. Background tasks are signaled to exit
     /// when this is true.
     shutdown: AtomicBool,
 
     /// Map of keys to Notification triggers.
-    blocking_keys: DashMap<Bytes, Arc<Notify>>,
+    blocking_keys: DashMap<ThinBytes, Arc<Notify>>,
 }
 
 /// Shared state.
@@ -80,6 +179,36 @@ pub(crate) struct DbDropGuard {
 }
 
 impl Data {
+    /// Construct a byte value, storing inline when `slice.len() <= INLINE_CAP`.
+    #[inline]
+    pub fn from_bytes(slice: &[u8]) -> Data {
+        if slice.len() <= INLINE_CAP {
+            Data::InlineBytes(InlineBytes::new(slice))
+        } else {
+            Data::Bytes(ThinBytes::from_slice(slice))
+        }
+    }
+
+    /// Construct a simple-string value, storing inline when `slice.len() <= INLINE_CAP`.
+    #[inline]
+    pub fn from_string(slice: &[u8]) -> Data {
+        if slice.len() <= INLINE_CAP {
+            Data::InlineString(InlineBytes::new(slice))
+        } else {
+            Data::String(ThinBytes::from_slice(slice))
+        }
+    }
+
+    /// Borrow the underlying byte slice for any byte or string variant (inline or heap).
+    #[inline]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Data::InlineBytes(b) | Data::InlineString(b) => Some(b.as_slice()),
+            Data::Bytes(b) | Data::String(b) => Some(b.as_slice()),
+            Data::Integer(_) | Data::Double(_) | Data::Array(_) => None,
+        }
+    }
+
     /// Try to convert `Frame` to `Vec<Data>`.
     pub(crate) fn frame_to_data_vec(frame: Frame) -> Result<Vec<Data>, WalrusError> {
         match frame {
@@ -119,8 +248,8 @@ impl Db {
     /// Get the value associated with a key.
     ///
     /// Returns `None` if no value is associated with the key.
-    pub fn get(&self, key: &Bytes) -> Option<Data> {
-        // clone here is shallow as data is stored using `Bytes`.
+    pub fn get(&self, key: &[u8]) -> Option<Data> {
+        // clone here is shallow as data is stored using `ThinBytes`.
         self.shared
             .state
             .entries
@@ -128,23 +257,19 @@ impl Db {
             .map(|entry| entry.data.clone())
     }
 
-    pub(crate) fn get_mut(&self, key: &Bytes) -> Option<RefMut<'_, Bytes, Entry>> {
+    pub(crate) fn get_mut(&self, key: &[u8]) -> Option<RefMut<'_, ThinBytes, Entry>> {
         self.shared.state.entries.get_mut(key)
     }
 
-    pub(crate) fn get_ref(&self, key: &Bytes) -> Option<Ref<'_, Bytes, Entry>> {
+    pub(crate) fn get_ref(&self, key: &[u8]) -> Option<Ref<'_, ThinBytes, Entry>> {
         self.shared.state.entries.get(key)
     }
 
     /// Insert key value pair into db.
-    /// Optional expires_at determines the instant when key will expire.
-    /// If key already exists, its old value is replaced.
-    pub(crate) fn set(&self, key: &Bytes, value: Data, expire: Option<Duration>) {
+    /// Optional expire determines the duration until the key expires.
+    /// If key already exists, its old value is replaced in place without reallocating the key.
+    pub(crate) fn set(&self, key: &[u8], value: Data, expire: Option<Duration>) {
         let mut notify = false;
-        // The `key` still refers to the Bytes from the BytesMut buffer, to avoid memory mapping copy
-        // it before storing. `value` maybe owned already if its not bytes.
-        let stored_key = Bytes::copy_from_slice(&key);
-        let stored_value = value.to_owned();
 
         let expires_at = expire.map(|duration| {
             // Calculate the instant at which key will expire.
@@ -162,35 +287,57 @@ impl Db {
             when
         });
 
-        // Insert pair into dashmap, returns previous entry if key already present.
-        let prev = self.shared.state.entries.insert(
-            key.clone(),
-            Entry {
-                data: stored_value,
-                expires_at,
-            },
-        );
+        // Update existing entries in place to avoid allocating a new `ThinBytes` key.
+        // Drop DashMap guards before locking `expirations` to avoid deadlock with
+        // `purge_expired_keys`.
+        let (prev_expires_at, stored_key) =
+            if let Some(mut entry) = self.shared.state.entries.get_mut(key) {
+                let prev_exp = entry.expires_at;
+                entry.data = value;
+                entry.expires_at = expires_at;
+                let key_for_exp = if prev_exp.is_some() || expires_at.is_some() {
+                    Some(entry.key().clone())
+                } else {
+                    None
+                };
+                (prev_exp, key_for_exp)
+            } else {
+                let owned_key = ThinBytes::from_slice(key);
+                let key_for_exp = expires_at.map(|_| owned_key.clone());
+                let prev = self.shared.state.entries.insert(
+                    owned_key,
+                    Entry {
+                        data: value,
+                        expires_at,
+                    },
+                );
+                let prev_exp = prev.and_then(|p| p.expires_at);
+                let key_for_exp = match (key_for_exp, prev_exp) {
+                    (Some(k), _) => Some(k),
+                    (None, Some(_)) => Some(ThinBytes::from_slice(key)),
+                    (None, None) => None,
+                };
+                (prev_exp, key_for_exp)
+            };
 
-        // If prev entry was present then remove its expiration to avoid data leak.
-        if let Some(prev) = prev {
-            if let Some(when) = prev.expires_at {
-                self.shared
-                    .state
-                    .expirations
-                    .lock()
-                    .unwrap()
-                    .remove(&(when, stored_key.clone()));
-            }
-        }
-
-        // Track the expiration of new entry.
-        if let Some(when) = expires_at {
+        // If prev entry was present then remove its expiration to avoid stale entries.
+        if let (Some(when), Some(k)) = (prev_expires_at, &stored_key) {
             self.shared
                 .state
                 .expirations
                 .lock()
                 .unwrap()
-                .insert((when, stored_key));
+                .remove(&(when, k.clone()));
+        }
+
+        // Track the expiration of new entry.
+        if let (Some(when), Some(k)) = (expires_at, stored_key) {
+            self.shared
+                .state
+                .expirations
+                .lock()
+                .unwrap()
+                .insert((when, k));
         }
 
         // Notify the background task if it needs to update its state to reflect new expiration.
@@ -202,7 +349,7 @@ impl Db {
     /// Pop the first element of an array.
     /// Returns `None` if the array is empty or key does not exist.
     /// Returns `Err` if key holds a non-array value.
-    pub(crate) fn pop_front(&self, key: &Bytes) -> Result<Option<Data>, WalrusError> {
+    pub(crate) fn pop_front(&self, key: &[u8]) -> Result<Option<Data>, WalrusError> {
         let mut remove = false;
         let data = {
             let maybe_entry = self.shared.state.entries.get_mut(key);
@@ -232,7 +379,7 @@ impl Db {
     /// Pop the last element of an array.
     /// Returns `None` if the array is empty or key does not exist.
     /// Returns `Err` if key holds a non-array value.
-    pub(crate) fn pop_back(&self, key: &Bytes) -> Result<Option<Data>, WalrusError> {
+    pub(crate) fn pop_back(&self, key: &[u8]) -> Result<Option<Data>, WalrusError> {
         let mut remove = false;
         let data = {
             let maybe_entry = self.shared.state.entries.get_mut(key);
@@ -262,18 +409,21 @@ impl Db {
     }
 
     /// Notify a connection waiting on a key.
-    pub(crate) fn notify_blocked(&self, key: &Bytes) {
+    pub(crate) fn notify_blocked(&self, key: &[u8]) {
         if let Some(notify) = self.shared.state.blocking_keys.get(key) {
             notify.notify_one();
         }
     }
 
     /// Get or create a notifier for a key.
-    pub(crate) fn get_or_create_notifier(&self, key: &Bytes) -> Arc<Notify> {
+    pub(crate) fn get_or_create_notifier(&self, key: &[u8]) -> Arc<Notify> {
+        if let Some(notify) = self.shared.state.blocking_keys.get(key) {
+            return notify.clone();
+        }
         self.shared
             .state
             .blocking_keys
-            .entry(key.clone())
+            .entry(ThinBytes::from_slice(key))
             .or_insert_with(|| Arc::new(Notify::new()))
             .clone()
     }
@@ -400,49 +550,50 @@ pub(crate) async fn wait_on_any(notifiers: &[Arc<Notify>]) {
     futures.next().await;
 }
 
-/// Takes Bytes and chooses the most optimal representation of the data.
-/// Returns a `Data` instance.
+/// Takes a byte slice and chooses the most optimal representation of the data.
+/// Uses `InlineBytes` for non-numeric values up to `INLINE_CAP` bytes and allocates
+/// `ThinBytes` only for longer non-numeric payloads.
 ///
 /// # example
 /// b'123' will be represented as `Data::Integer(123)`.
 /// b'123.456' will be represented as `Data::Double(123.456)`.
-pub(crate) fn optimize_storage(bytes: Bytes) -> Data {
-    if let Some(i) = parse::extract_i64_strict(&bytes) {
+pub(crate) fn optimize_storage(bytes: &[u8]) -> Data {
+    if let Some(i) = parse::extract_i64_strict(bytes) {
         Data::Integer(i)
-    } else if let Some(f) = parse::extract_f64(&bytes) {
+    } else if let Some(f) = parse::extract_f64(bytes) {
         Data::Double(f)
     } else {
-        Data::Bytes(bytes)
+        Data::from_bytes(bytes)
     }
 }
 
-/// Convert `i64` to `Bytes`.
-/// Converts `i64` to a slice of bytes which are then copied into a `Bytes` instance.
-pub(crate) fn int_to_bytes(val: i64) -> Bytes {
-    let mut buf = itoa::Buffer::new();
-    let printed = buf.format(val);
-    Bytes::copy_from_slice(printed.as_bytes())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Convert `f64` to `Bytes`.
-/// Converts `f64` to a slice of bytes which are then copied into a `Bytes` instance.
-pub(crate) fn double_to_bytes(val: f64) -> Bytes {
-    use ryu;
-    // RESP3 Special cases: +inf, -inf, nan
-    if val.is_infinite() {
-        if val.is_sign_positive() {
-            return Bytes::copy_from_slice(b"inf");
-        } else {
-            return Bytes::copy_from_slice(b"-inf");
-        }
-    } else if val.is_nan() {
-        return Bytes::copy_from_slice(b"nan");
+    #[test]
+    fn data_size_and_sso_equality() {
+        assert_eq!(size_of::<Data>(), 16);
+
+        let short_inline = Data::from_bytes(b"value");
+        assert!(matches!(short_inline, Data::InlineBytes(_)));
+        assert_eq!(short_inline.as_bytes(), Some(b"value".as_slice()));
+
+        let short_heap = Data::Bytes(ThinBytes::from_slice(b"value"));
+        assert_eq!(short_inline, short_heap);
+        assert_eq!(short_heap, short_inline);
+
+        let exact = Data::from_string(b"0123456789abcd");
+        assert!(matches!(exact, Data::InlineString(_)));
+        assert_eq!(exact, Data::String(ThinBytes::from_slice(b"0123456789abcd")));
+        assert_ne!(exact, Data::from_bytes(b"0123456789abcd"));
+
+        let long = Data::from_bytes(b"0123456789abcde");
+        assert!(matches!(long, Data::Bytes(_)));
+        assert_eq!(long.as_bytes(), Some(b"0123456789abcde".as_slice()));
+
+        let empty = Data::from_bytes(b"");
+        assert!(matches!(empty, Data::InlineBytes(_)));
+        assert_eq!(empty.as_bytes(), Some(b"".as_slice()));
     }
-
-    // Use ryu crate for better performance than format!() or to_string() method.
-    // Uses a stack allocated buffer to avoid heap allocations.
-    let mut buffer = ryu::Buffer::new();
-    let printed: &str = buffer.format(val);
-
-    Bytes::copy_from_slice(printed.as_bytes())
 }

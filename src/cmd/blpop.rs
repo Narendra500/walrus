@@ -6,9 +6,10 @@ use tokio::{sync::Notify, time::sleep};
 
 use crate::{
     Connection,
-    db::{Data, Db, wait_on_any},
+    db::{Db, wait_on_any},
     errors::WalrusError,
     frame::Frame,
+    thin_bytes::ThinBytes,
 };
 
 /// BLPop command.
@@ -26,14 +27,25 @@ use crate::{
 /// list of keys will be popped.
 #[derive(Debug)]
 pub struct BLPop {
-    keys: Vec<Bytes>,
+    keys: Vec<ThinBytes>,
     timeout: f64,
 }
 
 impl BLPop {
     /// Returns a new BLPop command.
     pub fn new(keys: Vec<Bytes>, timeout: f64) -> Self {
-        Self { keys, timeout }
+        Self {
+            keys: keys.into_iter().map(ThinBytes::from).collect(),
+            timeout,
+        }
+    }
+
+    /// Creates a `BLPop` directly from borrowed slices (allocating each key once into `ThinBytes`).
+    pub(crate) fn from_slices(keys: &[&[u8]], timeout: f64) -> Self {
+        Self {
+            keys: keys.iter().map(|k| ThinBytes::from_slice(k)).collect(),
+            timeout,
+        }
     }
 
     /// Parse the BLPop command from an array frame.
@@ -70,8 +82,8 @@ impl BLPop {
                 match db.pop_front(key) {
                     Ok(Some(data)) => {
                         conn.write_data_array(
-                            vec![&Data::Bytes(key.clone()), &data].into_iter(),
-                            2 as usize,
+                            vec![&crate::db::Data::from_bytes(key), &data].into_iter(),
+                            2,
                         );
                         return Ok(());
                     }
@@ -112,7 +124,7 @@ impl BLPop {
         let mut frame = Frame::array();
         frame.push(Frame::Bulk(Bytes::from("BLPOP")));
         for key in self.keys {
-            frame.push(Frame::Bulk(Bytes::from(key)));
+            frame.push(Frame::Bulk(key.into()));
         }
         frame.push(Frame::Double(self.timeout));
 

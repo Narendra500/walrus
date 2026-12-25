@@ -1,9 +1,11 @@
 use crate::{
-    Command,
+    cmd,
     connection::Connection,
     db::{Db, DbDropGuard},
     errors::WalrusError,
+    frame::FrameRef,
 };
+use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -139,16 +141,28 @@ impl Listener {
 impl Handler {
     async fn run(&mut self) -> Result<(), WalrusError> {
         loop {
-            // Try to read a frame from the socket.
-            let frame = match self.connection.read_frame().await? {
-                Some(frame) => frame,
+            // Wait for a complete frame in the read buffer without splitting it.
+            let frame_len = match self.connection.read_frame_len().await? {
+                Some(len) => len,
                 // Peer closed the connection. Nothing to do further.
                 None => return Ok(()),
             };
 
-            let cmd = Command::from_frame(frame)?;
+            let outcome = {
+                let (buf, mut writer) = self.connection.split_frame_and_writer(frame_len);
+                let mut cursor = Cursor::new(buf);
+                match FrameRef::parse(&mut cursor) {
+                    Ok(frame) => cmd::dispatch_frame_ref(frame, &self.db, &mut writer),
+                    Err(e) => Err(e.into()),
+                }
+            };
+            self.connection.advance_buffer(frame_len);
 
-            let result = cmd.execute(&self.db, &mut self.connection).await;
+            let result = match outcome {
+                Ok(Some(blpop)) => blpop.execute(&self.db, &mut self.connection).await,
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
 
             if let Err(e) = result {
                 match e {

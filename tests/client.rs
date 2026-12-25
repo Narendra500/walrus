@@ -63,9 +63,9 @@ fn random_data_array(len: usize) -> VecDeque<Data> {
         let data_type_index = (random::<u64>() % data_type.len() as u64) as usize;
         let data_type = data_type[data_type_index].clone();
         let data = match data_type {
-            Data::String(_) => Data::String(random_bytes(6)),
+            Data::InlineString(_) | Data::String(_) => Data::from_string(&random_bytes(6)),
             Data::Integer(_) => Data::Integer(random::<i64>()),
-            Data::Bytes(_) => Data::Bytes(random_bytes(6)),
+            Data::InlineBytes(_) | Data::Bytes(_) => Data::from_bytes(&random_bytes(6)),
             _ => unreachable!(),
         };
         data_vec.push_back(data);
@@ -245,9 +245,9 @@ async fn lpush_test() {
     assert_eq!(rpush_response, len);
 
     let data2 = VecDeque::from([
-        Data::String(random_bytes(6)),
+        Data::from_string(&random_bytes(6)),
         Data::Integer(random::<i64>()),
-        Data::Bytes(Bytes::from(random_bytes(6))),
+        Data::from_bytes(&random_bytes(6)),
     ]);
     let len2 = data2.len() as i64;
     let lpush_response = client.lpush(list_key, data2).await.unwrap();
@@ -532,12 +532,15 @@ async fn blpop_test_key_priority() {
 
     // The server should have skipped 'key_empty' and popped from 'key_populated'
     // verify the key name returned by the server matches `key_populated`
-    let returned_key = match &result_array[0] {
-        Data::String(data) | Data::Bytes(data) => data.clone(),
-        _ => panic!("Expected key name to be a string or bytes"),
-    };
+    let returned_key = result_array[0]
+        .as_bytes()
+        .expect("Expected key name to be a string or bytes");
 
-    assert_eq!(returned_key, key_populated, "Popped from the wrong key!");
+    assert_eq!(
+        returned_key,
+        key_populated.as_ref(),
+        "Popped from the wrong key!"
+    );
     assert_eq!(result_array[1], expected_value);
 }
 
@@ -651,13 +654,13 @@ async fn blpop_multiple_waiters_fifo_order() {
 
     // Push the first element
     let mut data1 = VecDeque::new();
-    data1.push_back(Data::Bytes(Bytes::from("val1")));
+    data1.push_back(Data::from_bytes(b"val1"));
     client4.rpush(list_key.clone(), data1).await.unwrap();
 
     // The first waiter (client1) should be woken up and receive val1
     let res1 = handle1.await.unwrap();
     assert!(res1.is_some());
-    assert_eq!(res1.unwrap()[1], Data::Bytes(Bytes::from("val1")));
+    assert_eq!(res1.unwrap()[1], Data::from_bytes(b"val1"));
 
     // Verify other waiters are still blocked (not resolved yet)
     assert!(!handle2.is_finished());
@@ -665,13 +668,13 @@ async fn blpop_multiple_waiters_fifo_order() {
 
     // Push the second element
     let mut data2 = VecDeque::new();
-    data2.push_back(Data::Bytes(Bytes::from("val2")));
+    data2.push_back(Data::from_bytes(b"val2"));
     client4.rpush(list_key.clone(), data2).await.unwrap();
 
     // The second waiter (client2) should be woken up and receive val2
     let res2 = handle2.await.unwrap();
     assert!(res2.is_some());
-    assert_eq!(res2.unwrap()[1], Data::Bytes(Bytes::from("val2")));
+    assert_eq!(res2.unwrap()[1], Data::from_bytes(b"val2"));
 
     assert!(!handle3.is_finished());
 }

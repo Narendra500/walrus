@@ -80,7 +80,7 @@ impl RPush {
                         _ => conn.write_error_frame(WalrusError::WrongType.get_msg()),
                     }
                 } else {
-                    let mut list = ChunkedVec::new();
+                    let mut list = Box::new(ChunkedVec::new());
                     for frame in frames.drain(start_pos..) {
                         list.push_back(
                             Data::try_from(frame).map_err(|e| WalrusError::Internal(e))?,
@@ -107,7 +107,11 @@ impl RPush {
                     // Key doesn't exist, create it.
                     let list_len = new_data.len();
 
-                    db.set(&key, Data::Array(ChunkedVec::from(new_data)), None);
+                    db.set(
+                        &key,
+                        Data::Array(Box::new(ChunkedVec::from(new_data))),
+                        None,
+                    );
 
                     conn.write_data(&Data::Integer(list_len as i64));
                     db.notify_blocked(&key);
